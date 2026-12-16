@@ -128,6 +128,17 @@ struct SaveChecks {
                 precondition(error.localizedDescription.contains(hint) && !error.localizedDescription.contains("secret"))
             }
         }
+        for host in ["www.tiktok.com", "x.com", "twitter.com", "x.com.example.invalid", "example.invalid",
+                     "www.youtube.com", "user@x.com", "www.tiktok.com:8443"] {
+            let url = URL(string: "https://" + host + "/video")!
+            let denied = coordinator.requestError("ERROR: HTTP Error 403", url: url, stage: .download, access: session)
+            precondition(denied.permitsAnonymousRetry(for: url.absoluteString) == ["www.tiktok.com", "x.com", "twitter.com"].contains(host))
+            precondition(!denied.permitsAnonymousRetry(for: url.absoluteString + "?different"))
+            for problem in ["ERROR: HTTP Error 429", "ERROR: login required", "ERROR: CERTIFICATE_VERIFY_FAILED"] {
+                let issue = coordinator.requestError(problem, url: url, stage: .metadata, access: session)
+                precondition(!issue.permitsAnonymousRetry(for: url.absoluteString))
+            }
+        }
         _ = coordinator.requestCancellation()
         do {
             _ = try await coordinator.resolveMediaURL(short) { _ in }
@@ -136,12 +147,105 @@ struct SaveChecks {
         print("Passed anonymous 403 retry, consent scope, cancellation, redaction and network error checks.")
     }
 
+    // Exercise the real selection and retry path without a network connection or a browser.
+    static func checkPublicStreams(in root: URL) async throws {
+        let fixture = root.appendingPathComponent("fixture")
+        let log = root.appendingPathComponent("attempts")
+        let script = #"""
+        #!/bin/sh
+        set -eu
+        base="$(dirname "$0")"
+        strict=no
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            -f) shift; selection="$1" ;;
+            -o) shift; target="$1" ;;
+            --abort-on-unavailable-fragments) strict=yes ;;
+            --cookies) exit 91 ;;
+          esac
+          shift
+        done
+        test ! -e "$target.part"
+        touch "$target.part"
+        echo "$selection $strict" >> "$base/attempts"
+        cat "$base/denial" >&2
+        exit 1
+        """#
+        try script.write(to: fixture, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+        let tools = Toolchain(runtime: fixture, deno: nil, python: fixture, ytDlp: fixture,
+                              ffmpeg: fixture, ffprobe: fixture, ytDlpVersion: "test", trustState: .trusted("fixture"))
+        let json = #"""
+        {"original_language":"en","formats":[
+          {"format_id":"137","protocol":"https","height":1080,"width":1920,"vcodec":"avc1","acodec":"none"},
+          {"format_id":"140","protocol":"https","vcodec":"none","acodec":"mp4a","abr":128,"language":"en"},
+          {"format_id":"270","protocol":"m3u8_native","height":1080,"width":1920,"vcodec":"avc1","acodec":"none"},
+          {"format_id":"233","protocol":"m3u8_native","vcodec":"none","acodec":"mp4a","tbr":48,"language":"en"},
+          {"format_id":"234","protocol":"m3u8_native","vcodec":"none","acodec":"mp4a","tbr":128,"language":"en"},
+          {"format_id":"other","protocol":"m3u8_native","vcodec":"none","acodec":"mp4a","tbr":192,"language":"fr"}
+        ]}
+        """#
+        let site = URL(string: "https://www.youtube.com/watch?v=abcdefghijk")!
+        let forbidden = "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        func attempts(_ mode: DownloadMode, data: String? = nil, address: URL? = nil, failure: String? = nil) async throws -> [String] {
+            try Data().write(to: log)
+            try Data((failure ?? forbidden).utf8).write(to: root.appendingPathComponent("denial"))
+            let original = root.appendingPathComponent("existing." + mode.fileExtension)
+            try Data("original".utf8).write(to: original)
+            let url = address ?? site
+            let metadata = try JSONDecoder().decode(VideoMetadata.self, from: Data((data ?? json).utf8))
+            let request = PreparedDownload(requestURL: url, metadata: metadata, cookieAccessMode: .anonymous,
+                                           toolchain: tools, sourceKind: .video, service: SupportedService(url: url))
+            do {
+                _ = try await DownloadCoordinator().performDownload(prepared: request, mode: mode,
+                    videoSettings: .init(preset: .high, preserveOriginalWhenPossible: true),
+                    destination: SaveDestination(original)) { _ in }
+                preconditionFailure("A failed attempt was published")
+            } catch DownloadError.authenticationRequired(let challenge) {
+                precondition(challenge.requestURL == url && challenge.stage == .download)
+            } catch DownloadError.certificateVerificationFailed {
+                precondition(failure?.contains("CERTIFICATE_VERIFY_FAILED") == true)
+            } catch DownloadError.downloadFailed(let reason) {
+                precondition(reason.contains("429"))
+            }
+            let kept = try Data(contentsOf: original)
+            precondition(kept == Data("original".utf8))
+            return try String(contentsOf: log, encoding: .utf8).split(separator: "\n").map(String.init)
+        }
+        let movie = try await attempts(.videoMov)
+        let sound = try await attempts(.audioWav)
+        guard movie.map({ $0.components(separatedBy: " ")[0] }) == ["137+140","270+234"],
+              sound.map({ $0.components(separatedBy: " ")[0] }) == ["140","234"],
+              movie.last?.hasSuffix(" yes") == true, sound.last?.hasSuffix(" yes") == true else {
+            print("Unexpected anonymous stream attempts", movie, sound)
+            throw DownloadError.downloadFailed("Missing bounded public stream retry")
+        }
+        let lower = json.replacingOccurrences(of: #""m3u8_native","height":1080"#, with: #""m3u8_native","height":720"#)
+        let restricted = json.replacingOccurrences(of: #""format_id":"270""#, with: #""format_id":"270","has_drm":"maybe""#)
+        let noBitrate = json.replacingOccurrences(of: #""acodec":"mp4a","tbr":48"#, with: #""ext":"mp4","format_note":"Default, low""#)
+            .replacingOccurrences(of: #""acodec":"mp4a","tbr":128"#, with: #""ext":"mp4","format_note":"Default, high""#)
+        let alternate = try await attempts(.audioWav, data: noBitrate)
+        precondition(alternate.last == "234 yes")
+        let noMatchingAudio = json.replacingOccurrences(of: #""tbr":48,"language":"en""#, with: #""tbr":48,"language":"fr""#)
+            .replacingOccurrences(of: #""tbr":128,"language":"en""#, with: #""tbr":128,"language":"fr""#)
+        for rows in [try await attempts(.videoMov, data: lower), try await attempts(.audioWav, data: noMatchingAudio),
+                     try await attempts(.videoMov, data: restricted),
+                     try await attempts(.videoMov, address: URL(string: "https://example.invalid/clip")!),
+                     try await attempts(.videoMov, failure: "ERROR: login required"),
+                     try await attempts(.videoMov, failure: "ERROR: HTTP Error 429"),
+                     try await attempts(.videoMov, failure: "ERROR: CERTIFICATE_VERIFY_FAILED HTTP Error 403")] {
+            precondition(rows.count == 1)
+        }
+        print("Passed equivalent HLS fallback, language, resolution, consent boundaries and destination integrity.")
+    }
+
     static func main() async throws {
         try await checkShortLinks()
         try await checkSessionRequests()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkPublicStreams(in: root)
 
         try await withThrowingTaskGroup(of: Void.self) { children in
             for _ in 0..<32 {

@@ -128,6 +128,7 @@ final class DownloadViewModel: ObservableObject {
         var cookieWorkspace: URL?
         var sessionAttempts = 0
         var sessionRequest: SessionRequest? = withCookies ? .manual : nil
+        var retryingWithoutSession = false
         let progress: @Sendable (OperationUpdate) -> Void = { [weak self] update in
             Task { @MainActor in
                 guard let self, self.isWorking, self.requestID == request else { return }
@@ -142,9 +143,10 @@ final class DownloadViewModel: ObservableObject {
         }
 
         while true {
-            status = .progress("Checking installed tools...")
+            status = .progress(retryingWithoutSession ? "Retrying without your site session…" : "Checking installed tools...")
 
             do {
+                try coordinator.throwIfCancellationRequested()
                 try coordinator.prepareWorkspaceForNewOperation()
                 if let pending = sessionRequest {
                     let site: URL
@@ -219,8 +221,23 @@ final class DownloadViewModel: ObservableObject {
                 return
             } catch let error as DownloadError {
                 resetProgress()
+                // Download already tried public access. Only an explicit session-first request
+                // can fall back, and it must restart with fresh metadata and no session files.
+                if withCookies, !retryingWithoutSession, error.permitsAnonymousRetry(for: requestURL),
+                   let workspace = cookieWorkspace {
+                    do {
+                        try FileManager.default.removeItem(at: workspace)
+                    } catch {
+                        status = .failure("Couldn’t clear the temporary session. Download stopped.")
+                        return
+                    }
+                    cookieWorkspace = nil
+                    cookieAccessMode = .anonymous
+                    retryingWithoutSession = true
+                    continue
+                }
                 if case let .authenticationRequired(challenge) = error {
-                    guard sessionAttempts < 2 else {
+                    guard !retryingWithoutSession, sessionAttempts < 2 else {
                         status = .failure("The site still requires verification. Check that the signed-in account can play this link.")
                         return
                     }

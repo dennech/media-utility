@@ -588,44 +588,10 @@ final class DownloadCoordinator: @unchecked Sendable {
         progress: @escaping @Sendable (OperationUpdate) -> Void
     ) async throws -> URL {
         let video = try pickVideoFormat(from: prepared.metadata)
-        let selector: String
-        let shouldMerge: Bool
-
-        if video.includesAudio {
-            selector = video.formatID
-            shouldMerge = false
-        } else if let audio = pickAudioOnlyFormat(from: prepared.metadata) {
-            selector = "\(video.formatID)+\(audio.formatID)"
-            shouldMerge = true
-        } else {
-            selector = video.formatID
-            shouldMerge = false
-        }
-
-        let template = tempDirectory.appendingPathComponent("download.video.%(ext)s").path
-        let parser = YtDlpProgressParser(message: "Downloading source video...", emit: progress)
-
-        try await runDownloadWithFallback(
-            prepared: prepared,
-            outputHandler: { _, text in
-                parser.consume(text)
-            },
-            buildArguments: {
-                var arguments = ytDlpBaseArguments(toolchain: prepared.toolchain, cookieAccessMode: prepared.cookieAccessMode)
-                arguments += [
-                    "--newline",
-                    "-f", selector,
-                ]
-                if shouldMerge {
-                    arguments += ["--merge-output-format", "mkv"]
-                }
-                arguments += ["-o", template, "--", prepared.requestURL.absoluteString]
-                return arguments
-            }
-        )
+        let audio = video.includesAudio ? nil : pickAudioOnlyFormat(from: prepared.metadata)
+        let sourcePath = try await downloadSource(prepared, video: video, audio: audio,
+                                                  in: tempDirectory, progress: progress)
         try throwIfCancellationRequested()
-
-        let sourcePath = try resolveDownloadedSource(in: tempDirectory, prefix: "download.video.")
         progress(.downloading(message: "Downloading source video...", fraction: 1))
 
         try await convertToMov(
@@ -645,28 +611,9 @@ final class DownloadCoordinator: @unchecked Sendable {
         progress: @escaping @Sendable (OperationUpdate) -> Void
     ) async throws -> URL {
         let audio = try pickAudioFormat(from: prepared.metadata)
-        let template = tempDirectory.appendingPathComponent("download.audio.%(ext)s").path
-        let parser = YtDlpProgressParser(message: "Downloading source audio...", emit: progress)
-
-        try await runDownloadWithFallback(
-            prepared: prepared,
-            outputHandler: { _, text in
-                parser.consume(text)
-            },
-            buildArguments: {
-                var arguments = ytDlpBaseArguments(toolchain: prepared.toolchain, cookieAccessMode: prepared.cookieAccessMode)
-                arguments += [
-                    "--newline",
-                    "-f", audio.formatID,
-                    "-o", template, "--",
-                    prepared.requestURL.absoluteString,
-                ]
-                return arguments
-            }
-        )
+        let sourceURL = try await downloadSource(prepared, video: nil, audio: audio,
+                                                 in: tempDirectory, progress: progress)
         try throwIfCancellationRequested()
-
-        let sourceURL = try resolveAudioSource(in: tempDirectory, preferredExtension: audio.ext)
         progress(.downloading(message: "Downloading source audio...", fraction: 1))
 
         let probe = try await probeMediaInfo(at: sourceURL, toolchain: prepared.toolchain)
@@ -709,15 +656,6 @@ final class DownloadCoordinator: @unchecked Sendable {
         return saveURL
     }
 
-    private func resolveAudioSource(in directory: URL, preferredExtension: String) throws -> URL {
-        let preferred = directory.appendingPathComponent("download.audio.\(preferredExtension)")
-        if FileManager.default.fileExists(atPath: preferred.path) {
-            return preferred
-        }
-
-        return try resolveDownloadedSource(in: directory, prefix: "download.audio.")
-    }
-
     private func resolveDownloadedSource(in directory: URL, prefix: String) throws -> URL {
         let contents = try FileManager.default.contentsOfDirectory(
             at: directory,
@@ -725,29 +663,87 @@ final class DownloadCoordinator: @unchecked Sendable {
             options: [.skipsHiddenFiles]
         )
 
-        guard let match = contents.first(where: { $0.lastPathComponent.hasPrefix(prefix) }) else {
+        let outputs = contents.filter {
+            $0.deletingPathExtension().lastPathComponent == prefix &&
+                !["part", "ytdl", "tmp"].contains($0.pathExtension)
+        }
+        guard outputs.count == 1, let match = outputs.first else {
             throw DownloadError.downloadFailed("yt-dlp finished, but the downloaded source file could not be found.")
         }
         return match
     }
 
-    private func runDownloadWithFallback(
-        prepared: PreparedDownload,
-        outputHandler: (@Sendable (ProcessStream, String) -> Void)? = nil,
-        buildArguments: () -> [String]
-    ) async throws {
-        let result = try await runTrackedProcess(
-            executable: prepared.toolchain.python,
-            arguments: buildArguments(),
-            onOutput: outputHandler
-        )
-        try throwIfCancellationRequested()
-
-        if result.exitCode == 0 {
-            return
+    private func downloadSource(
+        _ prepared: PreparedDownload, video: VideoChoice?, audio: FormatChoice?, in workspace: URL,
+        progress: @escaping @Sendable (OperationUpdate) -> Void
+    ) async throws -> URL {
+        let prefix = video == nil ? "download.audio" : "download.video"
+        let primary = [video?.formatID, audio?.formatID].compactMap { $0 }.joined(separator: "+")
+        func fetch(_ selector: String, retry: Bool) async throws -> URL {
+            try throwIfCancellationRequested()
+            // A partial track from the first attempt must never be resumed or converted by the second.
+            let folder = workspace.appendingPathComponent(retry ? "alternate" : "original")
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: false)
+            let template = folder.appendingPathComponent(prefix + ".%(ext)s").path
+            var args = ytDlpBaseArguments(toolchain: prepared.toolchain, cookieAccessMode: prepared.cookieAccessMode)
+            args += ["--newline", "-f", selector]
+            if video != nil && audio != nil { args += ["--merge-output-format", "mkv"] }
+            if retry {
+                args += ["--downloader", "native", "--abort-on-unavailable-fragments"]
+            }
+            args += ["-o", template, "--", prepared.requestURL.absoluteString]
+            let message = video == nil ? "Downloading source audio..." : "Downloading source video..."
+            let parser = YtDlpProgressParser(message: message, emit: progress)
+            let result = try await runTrackedProcess(executable: prepared.toolchain.python, arguments: args,
+                                                     onOutput: { _, text in parser.consume(text) })
+            try throwIfCancellationRequested()
+            guard result.exitCode == 0 else {
+                throw requestError(result.stderr, url: prepared.requestURL, stage: .download, access: prepared.cookieAccessMode)
+            }
+            return try resolveDownloadedSource(in: folder, prefix: prefix)
         }
 
-        throw requestError(result.stderr, url: prepared.requestURL, stage: .download, access: prepared.cookieAccessMode)
+        do {
+            return try await fetch(primary, retry: false)
+        } catch DownloadError.authenticationRequired(let challenge) {
+            guard challenge.forbidden, prepared.cookieAccessMode == .anonymous, prepared.service == .youtube,
+                  let alternate = youtubeStream(in: prepared.metadata, video: video, audio: audio) else {
+                throw DownloadError.authenticationRequired(challenge)
+            }
+            progress(.downloading(message: "Trying another YouTube stream without signing in…", fraction: 0))
+            return try await fetch(alternate, retry: true)
+        }
+    }
+
+    // YouTube may offer the same media as direct files and as a segmented HLS stream.
+    // Use only advertised streams, preserving resolution and the selected audio language.
+    private func youtubeStream(in metadata: VideoMetadata, video: VideoChoice?, audio: FormatChoice?) -> String? {
+        let formats = metadata.formats
+        guard let audio, let original = formats.first(where: { $0.formatID == audio.formatID }),
+              original.protocolName == "https" else { return nil }
+        let streaming = formats.filter {
+            streamingProtocols.contains($0.protocolName ?? "") && $0.protection?.restricted != true &&
+                $0.formatID.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil
+        }
+        let language = normalizeLanguageCode(original.language ?? metadata.originalLanguage ?? metadata.language)
+        let tracks = streaming.filter { format in
+            guard format.vcodec == "none", format.acodec != "none",
+                  hasPlayableAudioTrack(format) || format.ext == "mp4" else { return false }
+            let candidate = normalizeLanguageCode(format.language)
+            return candidate == language || languageMatches(candidate, preferredLanguage: language)
+        }
+        guard !tracks.isEmpty else { return nil }
+        // Some HLS tracks only report “Default, high” or “Default, low”, without a bitrate.
+        let high = tracks.filter { $0.formatNote?.lowercased().contains("high") == true }
+        let alternate = makeAudioChoice(from: high.isEmpty ? tracks : high, metadata: metadata)
+        guard let video else { return alternate.formatID }
+        guard !video.includesAudio, video.height > 0, video.width > 0,
+              formats.contains(where: { $0.formatID == video.formatID && $0.protocolName == "https" }),
+              let stream = streaming.filter({
+                  $0.width == video.width && $0.height == video.height && ($0.fps ?? 0) >= video.fps &&
+                      ($0.vcodec ?? "none") != "none" && $0.acodec == "none"
+              }).max(by: { videoRank(for: $0) < videoRank(for: $1) }) else { return nil }
+        return "\(stream.formatID)+\(alternate.formatID)"
     }
 
     private func convertToMov(
@@ -1193,7 +1189,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         if forbidden || unauthorized || login {
             guard url.scheme?.lowercased() == "https" else { return .insecureSession }
             if forbidden && access != .anonymous {
-                return failure("The site denied access with cookies (403). For public media, try Download without cookies. For private media, check your account or choose With Cookies → Sign In Again.")
+                return .sessionForbidden(url)
             }
             let message: String
             if forbidden {
@@ -1203,7 +1199,7 @@ final class DownloadCoordinator: @unchecked Sendable {
             } else {
                 message = "The site requires sign-in or verification to access this media."
             }
-            return .authenticationRequired(AuthChallenge(requestURL: url, stage: stage, promptMessage: message))
+            return .authenticationRequired(AuthChallenge(requestURL: url, stage: stage, forbidden: forbidden, promptMessage: message))
         }
         if value.contains("requested format is not available") {
             return failure("The requested media stream is unavailable. Check playback in your browser and try the full link again.")

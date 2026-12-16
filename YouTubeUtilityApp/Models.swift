@@ -314,6 +314,7 @@ enum AuthChallengeStage {
 struct AuthChallenge: Equatable {
     let requestURL: URL
     let stage: AuthChallengeStage
+    let forbidden: Bool
     let promptMessage: String
 }
 
@@ -469,7 +470,17 @@ struct VideoMetadata: Decodable {
 }
 
 struct VideoFormat: Decodable {
+    struct Protection: Decodable {
+        let restricted: Bool
+
+        init(from decoder: Decoder) throws {
+            // yt-dlp can also return "maybe". Do not pick those streams for a retry.
+            restricted = (try? decoder.singleValueContainer().decode(Bool.self)) != false
+        }
+    }
+
     let formatID: String
+    let protection: Protection?
     let vcodec: String?
     let acodec: String?
     let protocolName: String?
@@ -490,6 +501,7 @@ struct VideoFormat: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case formatID = "format_id"
+        case protection = "has_drm"
         case vcodec
         case acodec
         case protocolName = "protocol"
@@ -537,6 +549,7 @@ enum DownloadError: LocalizedError {
     case toolchainBlocked(String)
     case metadataFailed(String)
     case authenticationRequired(AuthChallenge)
+    case sessionForbidden(URL)
     case downloadFailed(String)
     case conversionFailed(String)
     case invalidCookiesFile(String)
@@ -544,6 +557,19 @@ enum DownloadError: LocalizedError {
     case interrupted
     case unsupportedFormat(String)
     case workspaceUnavailable(String)
+
+    func permitsAnonymousRetry(for requestURL: String) -> Bool {
+        guard case let .sessionForbidden(site) = self,
+              site.absoluteString == requestURL, site.scheme?.lowercased() == "https",
+              site.port == nil || site.port == 443, site.user == nil, site.password == nil else { return false }
+        switch site.host(percentEncoded: true)?.lowercased() {
+        case "tiktok.com", "www.tiktok.com", "m.tiktok.com",
+             "x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com":
+            return true
+        default:
+            return false
+        }
+    }
 
     var errorDescription: String? {
         switch self {
@@ -561,6 +587,8 @@ enum DownloadError: LocalizedError {
             return message
         case let .authenticationRequired(challenge):
             return challenge.promptMessage
+        case .sessionForbidden:
+            return "The site denied access with cookies (403). For public media, try Download without cookies. For private media, check your account or choose With Cookies → Sign In Again."
         case let .downloadFailed(message):
             return message
         case let .conversionFailed(message):

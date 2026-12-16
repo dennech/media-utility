@@ -209,8 +209,8 @@
 				DEVELOPMENT_TEAM = "";
 				EXECUTABLE_NAME = YouTubeUtilityApp;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 4;
-				MARKETING_VERSION = 1.0.3;
+				CURRENT_PROJECT_VERSION = 5;
+				MARKETING_VERSION = 1.0.4;
 				INFOPLIST_KEY_CFBundleDisplayName = "Media Utility";
 				INFOPLIST_KEY_CFBundleName = "Media Utility";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
@@ -238,8 +238,8 @@
 				DEVELOPMENT_TEAM = "";
 				EXECUTABLE_NAME = YouTubeUtilityApp;
 				GENERATE_INFOPLIST_FILE = YES;
-				CURRENT_PROJECT_VERSION = 4;
-				MARKETING_VERSION = 1.0.3;
+				CURRENT_PROJECT_VERSION = 5;
+				MARKETING_VERSION = 1.0.4;
 				INFOPLIST_KEY_CFBundleDisplayName = "Media Utility";
 				INFOPLIST_KEY_CFBundleName = "Media Utility";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
