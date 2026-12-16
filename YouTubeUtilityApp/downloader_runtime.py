@@ -111,6 +111,20 @@ def write_site_session(cookies, url, target):
         stream.write("\n".join(rows) + "\n")
 
 
+def configure_https(engine, work, expected_digest):
+    try:
+        bundle = (engine / "ca-roots.pem").read_bytes()
+    except OSError:
+        sys.exit("HTTPS certificates are missing. Reinstall Media Utility.")
+    if not bundle or hashlib.sha256(bundle).hexdigest() != expected_digest:
+        sys.exit("HTTPS certificate checksum mismatch. Reinstall Media Utility.")
+    # OpenSSL reads paths lazily. Give it just the verified bytes in our private workspace.
+    verified = work / "ca-roots.pem"
+    verified.write_bytes(bundle)
+    os.environ["SSL_CERT_FILE"] = str(verified)
+    os.environ["SSL_CERT_DIR"] = str(work)
+
+
 def main():
     archive = Path(sys.argv[1])
     arguments = sys.argv[2:]
@@ -121,6 +135,9 @@ def main():
         raise ValueError("Downloader checksum mismatch. Run script/install-tools.sh.")
     # Import the same bytes that passed verification, even if the installation changes.
     with TemporaryDirectory(prefix="media-utility-engine-") as work:
+        engine = Path(__file__).resolve().parent / "Engine"
+        if engine.is_dir():
+            configure_https(engine, Path(work), lock["caBundleSHA256"])
         verified = Path(work) / "yt-dlp.zip"
         verified.write_bytes(payload)
         sys.path.insert(0, str(verified))

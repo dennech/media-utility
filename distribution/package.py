@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -31,6 +32,22 @@ def assets_at(cache):
                 shutil.copyfile(download.name, path)
         if hashlib.sha256(path.read_bytes()).hexdigest() != spec["sha256"]:
             raise ValueError(f"Cached checksum mismatch: {name}")
+
+
+def build_ca_bundle(cache, resources):
+    # Only carry forward roots already present in the reviewed baseline and
+    # still trusted in the subsequent snapshot. Never merge with local roots.
+    def roots(name):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=cache / name)
+        return set(context.get_ca_certs(binary_form=True))
+
+    trusted = roots("cacert-2026-11-05.pem") & roots("cacert-2026-12-03.pem")
+    bundle = "".join(ssl.DER_cert_to_PEM_cert(cert) for cert in sorted(trusted)).encode("ascii")
+    lock = json.loads((resources / "yt-dlp-lock.json").read_text())
+    if not trusted or hashlib.sha256(bundle).hexdigest() != lock["caBundleSHA256"]:
+        raise ValueError("The reviewed HTTPS root certificate set has changed.")
+    (resources / "Engine/ca-roots.pem").write_bytes(bundle)
 
 
 def copy_python(archive, engine):
@@ -68,6 +85,7 @@ def stage(architecture, cache, media, app, stage_dir):
     engine = resources / "Engine"
     binaries = engine / "bin"
     binaries.mkdir(parents=True)
+    build_ca_bundle(cache, resources)
     triplet = "aarch64" if architecture == "arm64" else "x86_64"
     copy_python(cache / f"cpython-3.13.18+20261110-{triplet}-apple-darwin-install_only_stripped.tar.gz", engine)
     with ZipFile(cache / f"deno-{triplet}-apple-darwin.zip") as source:

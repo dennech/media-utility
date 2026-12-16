@@ -13,6 +13,29 @@ import download_youtube as media
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_https_roots_are_verified_before_use(self):
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("runtime", ROOT / "YouTubeUtilityApp/downloader_runtime.py")
+        runtime = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runtime)
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ):
+            engine, work = Path(temp) / "Engine", Path(temp) / "work"
+            engine.mkdir()
+            work.mkdir()
+            source = engine / "ca-roots.pem"
+            digest = runtime.hashlib.sha256(b"fixture").hexdigest()
+            with self.assertRaises(SystemExit):
+                runtime.configure_https(engine, work, digest)
+            source.write_bytes(b"modified")
+            with self.assertRaises(SystemExit):
+                runtime.configure_https(engine, work, digest)
+            self.assertFalse((work / "ca-roots.pem").exists())
+            source.write_bytes(b"fixture")
+            runtime.configure_https(engine, work, digest)
+            source.write_bytes(b"modified")
+            self.assertEqual(Path(os.environ["SSL_CERT_FILE"]).read_bytes(), b"fixture")
+            self.assertEqual(Path(os.environ["SSL_CERT_DIR"]), work)
+
     def test_scoped_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "in", Path(tmp) / "out"

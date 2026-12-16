@@ -539,6 +539,7 @@ struct ProbeFormat: Decodable {
 
 enum DownloadError: LocalizedError {
     case invalidURL
+    case certificateVerificationFailed
     case missingTools(String)
     case toolchainBlocked(String)
     case metadataFailed(String)
@@ -555,6 +556,8 @@ enum DownloadError: LocalizedError {
         switch self {
         case .invalidURL:
             return "Enter a valid media link."
+        case .certificateVerificationFailed:
+            return "Couldn’t verify the site’s secure connection. Check the link and your Mac’s date and time, then try again."
         case let .missingTools(message):
             return message
         case let .toolchainBlocked(message):

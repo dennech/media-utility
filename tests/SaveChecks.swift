@@ -8,7 +8,65 @@ struct SaveChecks {
         precondition(failed)
     }
 
+    static func checkShortLinks() async throws {
+        let source = URL(string: "https://r2be.ru/example?r=wd")!
+        let link = ShortLink(source)!
+        let next = URL(string: "https://r2be.ru/second")!
+        let destination = URL(string: "https://www.rutube.ru:443/video/synthetic/?t=1&x=a%2Bb")!
+        var requests: [URL] = []
+        let resolved = try await link.resolve { url in
+            requests.append(url)
+            return url == source ? next : destination
+        }
+        precondition(requests == [source, next])
+        precondition(resolved.absoluteString == "https://rutube.ru/video/synthetic/?t=1&x=a%2Bb")
+        precondition(SupportedService(url: resolved) == .rutube)
+        precondition(ShortLink(resolved) == nil)
+        for address in ["http://r2be.ru/id", "https://r2be.ru.example.invalid/id",
+                        "https://r2be.ru:8443/id", "https://user@r2be.ru/id"] {
+            precondition(ShortLink(URL(string: address)!) == nil)
+        }
+        for address in ["http://rutube.ru/video/id", "https://rutube.ru.example.invalid/id",
+                        "https://user@rutube.ru/id", "https://rutube.ru:8443/id", "https://127.0.0.1/",
+                        "https://vm.tiktok.com/id", "https://www.tiktok.com/id", source.absoluteString] {
+            var count = 0
+            do {
+                _ = try await link.resolve { _ in
+                    count += 1
+                    return URL(string: address)!
+                }
+                preconditionFailure("Unexpected short link destination")
+            } catch DownloadError.metadataFailed { precondition(count == 1) }
+        }
+        var hops = 0
+        do {
+            _ = try await link.resolve { _ in
+                hops += 1
+                return URL(string: "https://r2be.ru/hop\(hops)")!
+            }
+            preconditionFailure("Redirect limit was ignored")
+        } catch DownloadError.metadataFailed { precondition(hops == 4) }
+
+        for (input, target) in [("https://vm.tiktok.com/id", "https://www.tiktok.com/video/id"),
+                                ("https://vt.tiktok.com/id", "https://m.tiktok.com/video/id"),
+                                ("https://on.soundcloud.com/id", "https://soundcloud.com/artist/track")] {
+            let short = ShortLink(URL(string: input)!)!
+            let actual = try await short.resolve { _ in URL(string: target)! }
+            precondition(actual.absoluteString == target)
+        }
+        let coordinator = DownloadCoordinator()
+        do {
+            _ = try await coordinator.prepareDownload(urlString: source.absoluteString,
+                cookieAccessMode: .cookiesFile(URL(fileURLWithPath: "/unused"))) { _ in }
+            preconditionFailure("An authenticated retry must use the resolved site")
+        } catch DownloadError.invalidURL {}
+        precondition(DownloadCoordinator.isCertificateError("ERROR: [SSL: CERTIFICATE_VERIFY_FAILED]"))
+        precondition(!DownloadCoordinator.isCertificateError("ERROR: login required"))
+        print("Passed short link, redirect boundary and certificate error checks.")
+    }
+
     static func main() async throws {
+        try await checkShortLinks()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }

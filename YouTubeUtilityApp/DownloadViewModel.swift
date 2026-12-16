@@ -108,6 +108,7 @@ final class DownloadViewModel: ObservableObject {
     private func runDownload(with urlString: String) async {
         lastSavedURL = nil
         resetProgress()
+        var requestURL = urlString
         var cookieAccessMode: CookieAccessMode = .anonymous
         let request = requestID
         var destination: SaveDestination?
@@ -126,7 +127,7 @@ final class DownloadViewModel: ObservableObject {
             do {
                 try coordinator.prepareWorkspaceForNewOperation()
                 let prepared = try await coordinator.prepareDownload(
-                    urlString: urlString,
+                    urlString: requestURL,
                     cookieAccessMode: cookieAccessMode
                 ) { [weak self] update in
                     Task { @MainActor in
@@ -193,6 +194,8 @@ final class DownloadViewModel: ObservableObject {
                             status = .note("Sign-in canceled.")
                             return
                         }
+                        // A retry belongs to the exact destination the user approved.
+                        requestURL = challenge.requestURL.absoluteString
                         cookieAccessMode = .cookiesFile(session)
                         sessionAttempts += 1
                     } catch {

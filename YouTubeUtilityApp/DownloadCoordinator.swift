@@ -235,6 +235,7 @@ final class DownloadCoordinator: @unchecked Sendable {
     private let movCompatibleVideoCodecs: Set<String> = ["h264", "hevc", "prores", "mpeg4"]
     private let movCompatibleAudioCodecs: Set<String> = ["aac", "alac", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le"]
     private var activeProcesses: [ObjectIdentifier: Process] = [:]
+    private var resolvingLink: Task<URL, Error>?
     private var cancellationRequested = false
 
     private struct WorkspaceMarker: Codable {
@@ -306,10 +307,25 @@ final class DownloadCoordinator: @unchecked Sendable {
     }
 
     func requestCancellation() -> [Process] {
-        stateQueue.sync {
+        let (resolution, processes) = stateQueue.sync {
             cancellationRequested = true
-            return Array(activeProcesses.values).filter { $0.isRunning }
+            return (resolvingLink, activeProcesses.values.filter { $0.isRunning })
         }
+        resolution?.cancel()
+        return processes
+    }
+
+    private func resolve(_ link: ShortLink) async throws -> URL {
+        let task = try stateQueue.sync {
+            guard !cancellationRequested else { throw DownloadError.interrupted }
+            let resolution = Task { try await link.resolve() }
+            resolvingLink = resolution
+            return resolution
+        }
+        defer { stateQueue.sync { resolvingLink = nil } }
+        let result = await task.result
+        try throwIfCancellationRequested()
+        return try result.get()
     }
 
     func prepareDownload(
@@ -325,7 +341,14 @@ final class DownloadCoordinator: @unchecked Sendable {
         }
 
         try throwIfCancellationRequested()
-        let url = SupportedService.mediaURL(input)
+        let url: URL
+        if let link = ShortLink(input) {
+            guard cookieAccessMode == .anonymous else { throw DownloadError.invalidURL }
+            progress(.status("Opening short link…"))
+            url = try await resolve(link)
+        } else {
+            url = SupportedService.mediaURL(input)
+        }
         let service = SupportedService(url: url)
         progress(.status("Checking installed tools..."))
         let toolchain = try await ToolchainLocator.locate()
@@ -520,6 +543,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         case let .success(metadata):
             return metadata
         case let .failure(message):
+            if Self.isCertificateError(message) { throw DownloadError.certificateVerificationFailed }
             if url.scheme?.lowercased() == "https", requiresAuthenticatedRetry(message) {
                 throw DownloadError.authenticationRequired(
                     authChallenge(
@@ -724,6 +748,7 @@ final class DownloadCoordinator: @unchecked Sendable {
             return
         }
 
+        if Self.isCertificateError(result.stderr) { throw DownloadError.certificateVerificationFailed }
         if prepared.requestURL.scheme?.lowercased() == "https", requiresAuthenticatedRetry(result.stderr) {
             throw DownloadError.authenticationRequired(
                 authChallenge(
@@ -1134,6 +1159,11 @@ final class DownloadCoordinator: @unchecked Sendable {
         return .audioOnly
     }
 
+    static func isCertificateError(_ output: String) -> Bool {
+        let message = output.lowercased()
+        return message.contains("certificate_verify_failed") || message.contains("certificate verify failed")
+    }
+
     private func requiresAuthenticatedRetry(_ output: String) -> Bool {
         let value = output.lowercased()
         return value.contains("sign in to confirm you’re not a bot")
@@ -1397,7 +1427,6 @@ enum ProcessRunner {
         if Bundle.main.object(forInfoDictionaryKey: "MediaUtilityBundledEngine") as? Bool == true,
            let bin = Bundle.main.resourceURL?.appendingPathComponent("Engine/bin") {
             environment["PATH"] = bin.path + ":/usr/bin:/bin"
-            environment["SSL_CERT_FILE"] = "/etc/ssl/cert.pem"
         }
 
         for key in preservedKeys {
