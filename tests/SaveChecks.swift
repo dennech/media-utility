@@ -65,8 +65,80 @@ struct SaveChecks {
         print("Passed short link, redirect boundary and certificate error checks.")
     }
 
+    static func checkSessionRequests() async throws {
+        let coordinator = DownloadCoordinator()
+        let session = CookieAccessMode.cookiesFile(URL(fileURLWithPath: "/unused"))
+        let short = "https://youtu.be/abcdefghijk"
+        let target = try await coordinator.resolveMediaURL(short) { _ in }
+        precondition(target.absoluteString == "https://www.youtube.com/watch?v=abcdefghijk")
+        let authorized = try await coordinator.resolveMediaURL(target.absoluteString, cookieAccessMode: session) { _ in }
+        precondition(authorized == target)
+        for invalid in [short, "https://user@example.invalid/movie", "file:///example.mov"] {
+            do {
+                _ = try await coordinator.resolveMediaURL(invalid, cookieAccessMode: session) { _ in }
+                preconditionFailure("Unresolved or invalid site accepted with cookies")
+            } catch DownloadError.invalidURL {}
+        }
+        let insecure = URL(string: "http://example.invalid/movie")!
+        do {
+            _ = try await coordinator.resolveMediaURL(insecure.absoluteString, cookieAccessMode: session) { _ in }
+            preconditionFailure("HTTP site accepted with cookies")
+        } catch DownloadError.insecureSession {}
+        for stage in [AuthChallengeStage.metadata, .download] {
+            func problem(_ output: String, _ mode: CookieAccessMode = .anonymous, url: URL? = nil) -> DownloadError {
+                coordinator.requestError(output, url: url ?? target, stage: stage, access: mode)
+            }
+            for denial in ["ERROR: unable to download video data: HTTP Error 403: Forbidden",
+                           "ERROR: [generic] HTTP 403", "ERROR: 403 Forbidden"] {
+                guard case .authenticationRequired(let prompt) = problem(denial) else {
+                    preconditionFailure("Missing consent offer")
+                }
+                precondition(prompt.requestURL == target && prompt.stage == stage && prompt.promptMessage.contains("403"))
+                guard case .insecureSession = problem(denial, url: insecure) else {
+                    preconditionFailure("Offered cookies on HTTP")
+                }
+                let repeated = problem(denial, session)
+                if case .authenticationRequired = repeated { preconditionFailure("Repeated 403 prompt") }
+                precondition(repeated.localizedDescription.contains("403"))
+                precondition(repeated.localizedDescription.contains("Download without cookies"))
+            }
+            for output in ["ERROR: HTTP Error 401: Unauthorized", "ERROR: Sign in to confirm you’re not a bot",
+                           "ERROR: Private video. Use --cookies-from-browser"] {
+                guard case .authenticationRequired = problem(output) else { preconditionFailure("Missing sign-in") }
+            }
+            for (output, hint) in [
+                ("WARNING: HTTP Error 403\nERROR: HTTP Error 429: Too Many Requests", "429"),
+                ("ERROR: [youtube] 403: Requested format is not available", "stream"),
+                ("ERROR: HTTP Error 403\nERROR: HTTP Error 404: Not Found", "link"),
+                ("ERROR: [SSL: CERTIFICATE_VERIFY_FAILED] HTTP Error 403", "secure connection"),
+                ("ERROR: Connection timed out. Use --cookies-from-browser", "too long"),
+                ("ERROR: HTTP Error 503", "later"),
+                ("ERROR: unable to download webpage: nodename nor servname provided", "address"),
+                ("ERROR: Connection reset by peer", "network"),
+                ("ERROR: Unsupported URL: https://example.invalid/403?secret", "full link"),
+                ("ERROR: Authorization: Bearer secret", "media tool"),
+                ("ERROR: /private/var/folders/secret/session.txt", "media tool"),
+                ("WARNING: HTTP Error 403", "failed")
+            ] {
+                let error = problem(output)
+                switch (stage, error) {
+                case (.metadata, .metadataFailed), (.download, .downloadFailed), (_, .certificateVerificationFailed): break
+                default: preconditionFailure("Unexpected session offer or failure stage")
+                }
+                precondition(error.localizedDescription.contains(hint) && !error.localizedDescription.contains("secret"))
+            }
+        }
+        _ = coordinator.requestCancellation()
+        do {
+            _ = try await coordinator.resolveMediaURL(short) { _ in }
+            preconditionFailure("Canceled sign-in continued")
+        } catch DownloadError.interrupted {}
+        print("Passed anonymous 403 retry, consent scope, cancellation, redaction and network error checks.")
+    }
+
     static func main() async throws {
         try await checkShortLinks()
+        try await checkSessionRequests()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }

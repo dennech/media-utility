@@ -328,11 +328,11 @@ final class DownloadCoordinator: @unchecked Sendable {
         return try result.get()
     }
 
-    func prepareDownload(
-        urlString: String,
-        cookieAccessMode: CookieAccessMode,
+    func resolveMediaURL(
+        _ urlString: String,
+        cookieAccessMode: CookieAccessMode = .anonymous,
         progress: @escaping @Sendable (OperationUpdate) -> Void
-    ) async throws -> PreparedDownload {
+    ) async throws -> URL {
         guard let input = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = input.scheme?.lowercased(),
               ["http", "https"].contains(scheme),
@@ -341,14 +341,25 @@ final class DownloadCoordinator: @unchecked Sendable {
         }
 
         try throwIfCancellationRequested()
-        let url: URL
-        if let link = ShortLink(input) {
-            guard cookieAccessMode == .anonymous else { throw DownloadError.invalidURL }
-            progress(.status("Opening short link…"))
-            url = try await resolve(link)
-        } else {
-            url = SupportedService.mediaURL(input)
+        if cookieAccessMode != .anonymous {
+            guard scheme == "https" else { throw DownloadError.insecureSession }
+            // A session can only be used on the exact site approved after resolution.
+            guard ShortLink(input) == nil, SupportedService.mediaURL(input) == input else { throw DownloadError.invalidURL }
+            return input
         }
+        if let link = ShortLink(input) {
+            progress(.status("Opening short link…"))
+            return try await resolve(link)
+        }
+        return SupportedService.mediaURL(input)
+    }
+
+    func prepareDownload(
+        urlString: String,
+        cookieAccessMode: CookieAccessMode,
+        progress: @escaping @Sendable (OperationUpdate) -> Void
+    ) async throws -> PreparedDownload {
+        let url = try await resolveMediaURL(urlString, cookieAccessMode: cookieAccessMode, progress: progress)
         let service = SupportedService(url: url)
         progress(.status("Checking installed tools..."))
         let toolchain = try await ToolchainLocator.locate()
@@ -358,7 +369,6 @@ final class DownloadCoordinator: @unchecked Sendable {
         progress(.status("Fetching \(detailLabel) (\(cookieAccessMode.statusLabel))..."))
         let metadata = try await probeMetadata(
             url: url,
-            service: service,
             toolchain: toolchain,
             cookieAccessMode: cookieAccessMode
         )
@@ -440,7 +450,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         }
     }
 
-    private func throwIfCancellationRequested() throws {
+    func throwIfCancellationRequested() throws {
         let wasCancelled = stateQueue.sync { cancellationRequested }
         if wasCancelled {
             throw DownloadError.interrupted
@@ -468,6 +478,7 @@ final class DownloadCoordinator: @unchecked Sendable {
 
     func prepareChromeSession(for url: URL, in directory: URL) async throws -> URL {
         let tools = try await ToolchainLocator.locate()
+        try tools.requireTrustedExecution()
         let target = directory.appendingPathComponent("session.txt")
         let result = try await runTrackedProcess(executable: tools.python, arguments: [
             "-I", "-S", "-B", tools.runtime.path, tools.ytDlp.path, "--site-session", url.absoluteString, target.path
@@ -534,7 +545,6 @@ final class DownloadCoordinator: @unchecked Sendable {
 
     private func probeMetadata(
         url: URL,
-        service: SupportedService,
         toolchain: Toolchain,
         cookieAccessMode: CookieAccessMode
     ) async throws -> VideoMetadata {
@@ -543,18 +553,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         case let .success(metadata):
             return metadata
         case let .failure(message):
-            if Self.isCertificateError(message) { throw DownloadError.certificateVerificationFailed }
-            if url.scheme?.lowercased() == "https", requiresAuthenticatedRetry(message) {
-                throw DownloadError.authenticationRequired(
-                    authChallenge(
-                        for: url,
-                        service: service,
-                        stage: .metadata,
-                        output: message
-                    )
-                )
-            }
-            throw DownloadError.metadataFailed(friendlyMessage(from: message))
+            throw requestError(message, url: url, stage: .metadata, access: cookieAccessMode)
         }
     }
 
@@ -748,19 +747,7 @@ final class DownloadCoordinator: @unchecked Sendable {
             return
         }
 
-        if Self.isCertificateError(result.stderr) { throw DownloadError.certificateVerificationFailed }
-        if prepared.requestURL.scheme?.lowercased() == "https", requiresAuthenticatedRetry(result.stderr) {
-            throw DownloadError.authenticationRequired(
-                authChallenge(
-                    for: prepared.requestURL,
-                    service: prepared.service,
-                    stage: .download,
-                    output: result.combined
-                )
-            )
-        }
-
-        throw DownloadError.downloadFailed(friendlyMessage(from: result.combined))
+        throw requestError(result.stderr, url: prepared.requestURL, stage: .download, access: prepared.cookieAccessMode)
     }
 
     private func convertToMov(
@@ -1162,37 +1149,69 @@ final class DownloadCoordinator: @unchecked Sendable {
     static func isCertificateError(_ output: String) -> Bool {
         let message = output.lowercased()
         return message.contains("certificate_verify_failed") || message.contains("certificate verify failed")
+            || message.contains("self-signed certificate") || message.contains("certificate has expired")
     }
 
-    private func requiresAuthenticatedRetry(_ output: String) -> Bool {
-        let value = output.lowercased()
-        return value.contains("sign in to confirm you’re not a bot")
-            || value.contains("sign in to confirm you're not a bot")
-            || value.contains("use --cookies-from-browser")
-            || value.contains("cookies-from-browser")
-            || value.contains("login required")
-            || value.contains("you need to log in")
-            || value.contains("requires login")
-            || value.contains("age-restricted")
-            || value.contains("age verification")
-            || value.contains("this video is private")
-            || value.contains("private video")
-            || value.contains("members-only")
-            || value.contains("content is not available without login")
-    }
+    func requestError(_ output: String, url: URL, stage: AuthChallengeStage, access: CookieAccessMode) -> DownloadError {
+        func failure(_ message: String) -> DownloadError {
+            stage == .metadata ? .metadataFailed(message) : .downloadFailed(message)
+        }
+        // Never derive a consent prompt from a warning, a media ID, a URL or a previous retry.
+        let detail = friendlyMessage(from: output)
+        let value = detail.lowercased()
+        func matches(_ pattern: String) -> Bool {
+            value.range(of: pattern, options: .regularExpression) != nil
+        }
+        if Self.isCertificateError(output) { return .certificateVerificationFailed }
+        if value.contains("timed out") || value.contains("timeout") {
+            return failure("The site took too long to respond. Check your connection and try again.")
+        }
+        if matches(#"name or service not known|nodename nor servname|name resolution|getaddrinfo|failed to resolve"#) {
+            return failure("Couldn’t find the site. Check the address and your internet connection.")
+        }
+        if matches(#"connection (refused|reset|aborted)|network is unreachable|no route to host|remote end closed|unable to connect"#) {
+            return failure("Lost the connection to the site. Check your network and try again.")
+        }
+        if matches(#"\bhttp(?: error)? 429\b|\b429 too many requests\b"#) {
+            return failure("The site is limiting requests (429). Wait a while before trying again.")
+        }
+        if matches(#"\bhttp(?: error)? (404|410)\b|\b404 not found\b"#) {
+            return failure("The media could not be found. Check that the link still opens in your browser.")
+        }
+        if matches(#"\bhttp(?: error)? 5\d\d\b"#) {
+            return failure("The site is having trouble responding. Try again later.")
+        }
+        if matches(#"not available in your (country|region)|geo.restricted"#) {
+            return failure("The site restricts this media in your region.")
+        }
 
-    private func authChallenge(
-        for url: URL,
-        service: SupportedService,
-        stage: AuthChallengeStage,
-        output: String
-    ) -> AuthChallenge {
-        AuthChallenge(
-            service: service,
-            requestURL: url,
-            reason: friendlyMessage(from: output),
-            stage: stage
-        )
+        let forbidden = matches(#"\bhttp(?: error)? 403\b|\b403 forbidden\b"#)
+        let unauthorized = matches(#"\bhttp(?: error)? 401\b|\b401 unauthorized\b"#)
+        let login = ["sign in to confirm", "cookies-from-browser", "login required", "you need to log in",
+                     "requires login", "age-restricted", "age verification", "this video is private",
+                     "private video", "members-only", "not available without login"].contains(where: value.contains)
+        if forbidden || unauthorized || login {
+            guard url.scheme?.lowercased() == "https" else { return .insecureSession }
+            if forbidden && access != .anonymous {
+                return failure("The site denied access with cookies (403). For public media, try Download without cookies. For private media, check your account or choose With Cookies → Sign In Again.")
+            }
+            let message: String
+            if forbidden {
+                message = "The site denied access (403). Retrying with cookies may help."
+            } else if access != .anonymous {
+                message = "Your session may have expired. Sign in again with an account that can play this link."
+            } else {
+                message = "The site requires sign-in or verification to access this media."
+            }
+            return .authenticationRequired(AuthChallenge(requestURL: url, stage: stage, promptMessage: message))
+        }
+        if value.contains("requested format is not available") {
+            return failure("The requested media stream is unavailable. Check playback in your browser and try the full link again.")
+        }
+        if value.contains("unsupported url") {
+            return failure("This link isn’t supported. Paste the full link from the media page.")
+        }
+        return failure(detail)
     }
 
     private func friendlyMessage(from output: String) -> String {
@@ -1201,18 +1220,18 @@ final class DownloadCoordinator: @unchecked Sendable {
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        if let errorLine = lines.reversed().first(where: { $0.contains("ERROR:") }) {
-            return safeDetail(errorLine.replacingOccurrences(of: "ERROR:", with: ""))
+        if let errorLine = lines.last(where: { $0.hasPrefix("ERROR:") }) {
+            return safeDetail(String(errorLine.dropFirst("ERROR:".count)))
         }
 
-        if let lastLine = lines.last {
+        if let lastLine = lines.last, !lastLine.hasPrefix("WARNING:") {
             return safeDetail(lastLine)
         }
 
         return "The operation failed."
     }
     private func safeDetail(_ line: String) -> String {
-        if line.range(of: #"(?i)(cookie:|authorization:|bearer |set-cookie|\{.*\})"#, options: .regularExpression) != nil {
+        if line.range(of: #"(?i)(cookie:|authorization:|bearer |set-cookie|\{.*\}|/Users/|/var/folders/|session\.txt)"#, options: .regularExpression) != nil {
             return "The media tool could not complete this operation."
         }
         let redacted = line.replacingOccurrences(of: #"(?i)https?://\S+"#, with: "[URL]", options: .regularExpression)

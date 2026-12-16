@@ -8,7 +8,9 @@ final class SiteSignIn: NSObject, WKNavigationDelegate, WKUIDelegate {
     private let address = NSTextField(labelWithString: "")
     private var observation: NSKeyValueObservation?
 
-    static func authorize(_ url: URL, in directory: URL, coordinator: DownloadCoordinator, renew: Bool) async throws -> URL? {
+    static func authorize(_ url: URL, in directory: URL, coordinator: DownloadCoordinator,
+                          renew: Bool, explanation: String? = nil) async throws -> URL? {
+        try coordinator.throwIfCancellationRequested()
         guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
               url.user == nil, url.password == nil else { throw DownloadError.invalidURL }
         let name = host + (url.port.map { ":\($0)" } ?? "")
@@ -19,14 +21,16 @@ final class SiteSignIn: NSObject, WKNavigationDelegate, WKUIDelegate {
         let saved = defaults.bool(forKey: marker) && !renew
         let consent = NSAlert()
         consent.messageText = "Use a site session for \(name)?"
-        consent.informativeText = chrome == nil
-            ? "Sign in in a separate Media Utility window. Only this site’s session can be used for this download."
-            : "Media Utility uses a separate Chrome profile for this site. Only this site’s session can be used for this download. macOS may ask about Chrome Safe Storage."
+        let privacy = chrome == nil
+            ? "Media Utility uses a separate window for this site. Only this site’s cookies will be used for this download."
+            : "Only cookies from this site’s separate Chrome profile will be used for this download. macOS may ask about Chrome Safe Storage."
+        consent.informativeText = [explanation, privacy].compactMap { $0 }.joined(separator: "\n\n")
         consent.addButton(withTitle: saved ? "Use Site Session" : "Sign In…")
         consent.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         if saved { consent.addButton(withTitle: "Sign In Again…") }
         let choice = consent.runModal()
         guard choice == .alertFirstButtonReturn || (saved && choice == .alertThirdButtonReturn) else { return nil }
+        try coordinator.throwIfCancellationRequested()
         let signIn = !saved || choice == .alertThirdButtonReturn
         let file: URL
         if let chrome {
@@ -56,6 +60,7 @@ final class SiteSignIn: NSObject, WKNavigationDelegate, WKUIDelegate {
             }
             do { file = try await coordinator.prepareChromeSession(for: url, in: directory) }
             catch {
+                if case DownloadError.interrupted = error { throw error }
                 defaults.removeObject(forKey: marker)
                 if saved && !signIn, case DownloadError.invalidCookiesFile = error {
                     return try await authorize(url, in: directory, coordinator: coordinator, renew: true)

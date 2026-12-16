@@ -30,7 +30,7 @@ struct ContentView: View {
                             Text(viewModel.updateState.infoText)
                             Text(viewModel.toolchainStatusText)
                             Divider()
-                            Text("Downloads start anonymously. If a site requires sign-in, you can approve a separate site session for that download.")
+                            Text("Download starts without cookies. Choose With Cookies to approve a site session for one download. Check the site name before you continue.")
                         }
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: 280, alignment: .leading)
@@ -85,11 +85,18 @@ struct ContentView: View {
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Download", action: viewModel.startDownload)
-                            .keyboardShortcut(.defaultAction)
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .disabled(viewModel.urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        HStack(spacing: 10) {
+                            Button("With Cookies…", systemImage: "lock", action: viewModel.startDownloadWithCookies)
+                                .accessibilityLabel("Download with cookies")
+                                .help("Use a separate site session for this download only")
+                            Button("Download", action: viewModel.startDownload)
+                                .keyboardShortcut(.defaultAction)
+                                .buttonStyle(.borderedProminent)
+                                .help("Start without cookies")
+                        }
+                        .fixedSize()
+                        .controlSize(.large)
+                        .disabled(viewModel.urlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 if viewModel.isWorking, let fraction = viewModel.processingProgress ?? viewModel.downloadProgress {

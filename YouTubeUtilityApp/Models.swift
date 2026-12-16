@@ -312,17 +312,9 @@ enum AuthChallengeStage {
 }
 
 struct AuthChallenge: Equatable {
-    let service: SupportedService
     let requestURL: URL
-    var host: String { requestURL.host ?? "" }
-    let reason: String
     let stage: AuthChallengeStage
-
-    var promptTitle: String { "Sign in to " + host + "?" }
-
-    var promptMessage: String {
-        "This site requires you to sign in before downloading."
-    }
+    let promptMessage: String
 }
 
 enum ToolTrustState: Equatable {
@@ -539,6 +531,7 @@ struct ProbeFormat: Decodable {
 
 enum DownloadError: LocalizedError {
     case invalidURL
+    case insecureSession
     case certificateVerificationFailed
     case missingTools(String)
     case toolchainBlocked(String)
@@ -556,6 +549,8 @@ enum DownloadError: LocalizedError {
         switch self {
         case .invalidURL:
             return "Enter a valid media link."
+        case .insecureSession:
+            return "Cookies require a secure connection. Paste the HTTPS link from the site and try again."
         case .certificateVerificationFailed:
             return "Couldn’t verify the site’s secure connection. Check the link and your Mac’s date and time, then try again."
         case let .missingTools(message):

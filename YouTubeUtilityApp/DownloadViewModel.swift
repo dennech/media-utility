@@ -67,6 +67,14 @@ final class DownloadViewModel: ObservableObject {
     }
 
     func startDownload() {
+        startDownload(withCookies: false)
+    }
+
+    func startDownloadWithCookies() {
+        startDownload(withCookies: true)
+    }
+
+    private func startDownload(withCookies: Bool) {
         guard canStartDownload else { return }
 
         let trimmed = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,7 +87,7 @@ final class DownloadViewModel: ObservableObject {
         requestID = UUID()
         coordinator.startRequest()
         downloadTask = Task {
-            await runDownload(with: trimmed)
+            await runDownload(with: trimmed, withCookies: withCookies)
         }
     }
 
@@ -105,7 +113,12 @@ final class DownloadViewModel: ObservableObject {
         await downloadTask?.value
     }
 
-    private func runDownload(with urlString: String) async {
+    private enum SessionRequest {
+        case manual
+        case retry(AuthChallenge)
+    }
+
+    private func runDownload(with urlString: String, withCookies: Bool) async {
         lastSavedURL = nil
         resetProgress()
         var requestURL = urlString
@@ -114,6 +127,13 @@ final class DownloadViewModel: ObservableObject {
         var destination: SaveDestination?
         var cookieWorkspace: URL?
         var sessionAttempts = 0
+        var sessionRequest: SessionRequest? = withCookies ? .manual : nil
+        let progress: @Sendable (OperationUpdate) -> Void = { [weak self] update in
+            Task { @MainActor in
+                guard let self, self.isWorking, self.requestID == request else { return }
+                self.apply(update)
+            }
+        }
 
         defer {
             if let cookieWorkspace { try? FileManager.default.removeItem(at: cookieWorkspace) }
@@ -126,15 +146,39 @@ final class DownloadViewModel: ObservableObject {
 
             do {
                 try coordinator.prepareWorkspaceForNewOperation()
+                if let pending = sessionRequest {
+                    let site: URL
+                    let explanation: String?
+                    switch pending {
+                    case .manual:
+                        site = try await coordinator.resolveMediaURL(requestURL, progress: progress)
+                        explanation = nil
+                    case .retry(let challenge):
+                        site = challenge.requestURL
+                        explanation = challenge.promptMessage
+                    }
+                    guard site.scheme?.lowercased() == "https" else { throw DownloadError.insecureSession }
+                    try coordinator.throwIfCancellationRequested()
+                    if let previous = cookieWorkspace { try FileManager.default.removeItem(at: previous) }
+                    let workspace = try coordinator.createTemporaryWorkspace()
+                    cookieWorkspace = workspace
+                    status = .progress("Waiting for site approval…")
+                    guard let session = try await SiteSignIn.authorize(site, in: workspace, coordinator: coordinator,
+                            renew: sessionAttempts > 0, explanation: explanation) else {
+                        status = .note("Canceled.")
+                        return
+                    }
+                    requestURL = site.absoluteString
+                    cookieAccessMode = .cookiesFile(session)
+                    sessionAttempts += 1
+                    sessionRequest = nil
+                }
                 let prepared = try await coordinator.prepareDownload(
                     urlString: requestURL,
-                    cookieAccessMode: cookieAccessMode
-                ) { [weak self] update in
-                    Task { @MainActor in
-                        guard let self, self.isWorking, self.requestID == request else { return }
-                        self.apply(update)
-                    }
-                }
+                    cookieAccessMode: cookieAccessMode,
+                    progress: progress
+                )
+                try coordinator.throwIfCancellationRequested()
 
                 let requestedMode = selectedMode
                 let effectiveMode = prepared.resolvedMode(for: requestedMode)
@@ -155,7 +199,7 @@ final class DownloadViewModel: ObservableObject {
 
                 if cookieAccessMode != .anonymous {
                     let serviceLabel = prepared.service == .generic ? (prepared.requestURL.host ?? "this source") : prepared.service.displayName
-                    status = .progress("Retrying \(serviceLabel) with \(cookieAccessMode.statusLabel) for this request only...")
+                    status = .progress("Downloading from \(serviceLabel) with your site session…")
                 } else {
                     status = .progress(initialPhaseDescription(for: effectiveMode))
                 }
@@ -165,13 +209,9 @@ final class DownloadViewModel: ObservableObject {
                     prepared: prepared,
                     mode: effectiveMode,
                     videoSettings: videoOutputSettings,
-                    destination: destination
-                ) { [weak self] update in
-                    Task { @MainActor in
-                        guard let self, self.isWorking, self.requestID == request else { return }
-                        self.apply(update)
-                    }
-                }
+                    destination: destination,
+                    progress: progress
+                )
 
                 lastSavedURL = finalURL
                 resetProgress()
@@ -180,28 +220,11 @@ final class DownloadViewModel: ObservableObject {
             } catch let error as DownloadError {
                 resetProgress()
                 if case let .authenticationRequired(challenge) = error {
-                    status = .progress(challenge.promptMessage)
                     guard sessionAttempts < 2 else {
                         status = .failure("The site still requires verification. Check that the signed-in account can play this link.")
                         return
                     }
-                    do {
-                        if let previous = cookieWorkspace { try? FileManager.default.removeItem(at: previous) }
-                        let workspace = try coordinator.createTemporaryWorkspace()
-                        cookieWorkspace = workspace
-                        guard let session = try await SiteSignIn.authorize(challenge.requestURL, in: workspace,
-                                coordinator: coordinator, renew: sessionAttempts > 0) else {
-                            status = .note("Sign-in canceled.")
-                            return
-                        }
-                        // A retry belongs to the exact destination the user approved.
-                        requestURL = challenge.requestURL.absoluteString
-                        cookieAccessMode = .cookiesFile(session)
-                        sessionAttempts += 1
-                    } catch {
-                        status = .failure(error.localizedDescription)
-                        return
-                    }
+                    sessionRequest = .retry(challenge)
                     continue
                 }
 
