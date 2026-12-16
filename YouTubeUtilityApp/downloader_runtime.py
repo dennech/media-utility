@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 def origin(url):
     parsed = urlsplit(url)
-    return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return parsed.scheme, parsed.hostname, port
 
 
 def restrict_session(url, deno=None):
@@ -156,8 +157,7 @@ def main():
         if "--cookies" in arguments:
             deno = Path(__file__).parent / "Engine/bin/deno"
             restrict_session(arguments[-1], deno if deno.is_file() else None)
-        # Match yt-dlp #18124 while keeping the verified 2026.10.21 archive.
-        yt_dlp.main(["--extractor-args", "youtube:player_js_variant=tv", *arguments])
+        yt_dlp.main(arguments)
 
 
 if __name__ == "__main__":

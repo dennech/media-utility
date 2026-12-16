@@ -65,9 +65,9 @@ python3 download_youtube.py --output-dir ~/Downloads 'MEDIA_URL_1' 'MEDIA_URL_2'
 
 ## Версия yt-dlp
 
-Закреплён официальный Unix-архив **2026.10.21**. Приложение проверяет SHA-256 и запускает проверенные байты в изолированном Python. Версия не меняется автоматически. В DMG поставляются Python, FFmpeg, ffprobe и Deno, а сценарий разработки получает инструменты отдельно. [Файл закрепления](YouTubeUtilityApp/yt-dlp-lock.json) · [Источники и SHA-256 компонентов DMG](distribution/assets.json)
+Закреплён официальный Unix-архив **2026.12.06**. Приложение проверяет SHA-256 и запускает проверенные байты в изолированном Python. Версия не меняется автоматически. В DMG поставляются Python, FFmpeg, ffprobe и Deno, а сценарий разработки получает инструменты отдельно. [Файл закрепления](YouTubeUtilityApp/yt-dlp-lock.json) · [Источники и SHA-256 компонентов DMG](distribution/assets.json)
 
-Начиная с версии 1.0.1 Media Utility использует совместимый вариант скрипта проигрывателя YouTube. Это исправляет получение дорожек для проигрывателей, обновлённых в ноябре 2026 года. [Исправление в yt-dlp](https://github.com/yt-dlp/yt-dlp/pull/18124)
+В Media Utility 1.0.5 загрузчик сам выбирает совместимый вариант проигрывателя YouTube для каждого ролика. [Изменения в yt-dlp](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.06)
 
 При пересмотре версии проверьте [релизы](https://github.com/yt-dlp/yt-dlp/releases), [уведомления безопасности](https://github.com/yt-dlp/yt-dlp/security/advisories) и сообщения о проблемах. Правила работы с cookies привязаны к сетевому коду проверенного релиза и требуют повторной проверки при обновлении.
 
@@ -91,7 +91,7 @@ python3 download_youtube.py --output-dir ~/Downloads 'MEDIA_URL_1' 'MEDIA_URL_2'
 
 ### Проекты, на которых основано приложение
 
-Спасибо разработчикам и сопровождающим yt-dlp и FFmpeg. Основной код yt-dlp опубликован под Unlicense. Официальный Unix-архив выбранного выпуска также включает компоненты под MIT и ISC. Сценарий сборки получает его у разработчиков. [Лицензия yt-dlp](https://github.com/yt-dlp/yt-dlp/blob/2026.10.21/LICENSE) · [Состав и лицензии выпуска](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.10.21)
+Спасибо разработчикам и сопровождающим yt-dlp и FFmpeg. Основной код yt-dlp опубликован под Unlicense. Официальный Unix-архив выбранного выпуска также включает компоненты под MIT и ISC. Сценарий сборки получает его у разработчиков. [Лицензия yt-dlp](https://github.com/yt-dlp/yt-dlp/blob/2026.12.06/LICENSE) · [Состав и лицензии выпуска](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.06)
 
 FFmpeg и ffprobe в DMG включают кодировщик x264 и распространяются под GPL версии 2 или новее. Полные исходники обоих компонентов и сценарий сборки приложены к выпуску. [Лицензирование FFmpeg](https://ffmpeg.org/legal.html)
 

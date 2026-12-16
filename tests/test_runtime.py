@@ -119,8 +119,9 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--player"]:
         options = yt_dlp.parse_options(arguments).ydl_opts
         with yt_dlp.YoutubeDL(options, auto_init=False) as downloader:
             extractor = YoutubeIE(downloader)
-            player_url = extractor._construct_player_url(player_id="deadbeef")
-            assert extractor._get_player_id_variant_and_path(player_url)[1] == "tv", player_url
+            for variant, expected in (("main", "tv"), ("tv_tcl", "tcl")):
+                player_url = extractor._construct_player_url(player_id="deadbeef", variant=variant)
+                assert extractor._get_player_id_variant_and_path(player_url)[1] == expected, player_url
 
     runtime = ROOT / "YouTubeUtilityApp/downloader_runtime.py"
     argv = [str(runtime), archive, "--ignore-config", "--no-remote-components", "--",
@@ -129,22 +130,35 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--player"]:
         runpy.run_path(str(runtime), run_name="__main__")
         start.assert_called_once()
 elif __name__ == "__main__" and sys.argv[1:2] == ["--session"]:
+    from urllib.request import Request
     archive = sys.argv[2]
     sys.path.insert(0, archive)
     from yt_dlp.cookies import YoutubeDLCookieJar
+    from yt_dlp.networking._urllib import HTTPHandler
     spec = importlib.util.spec_from_file_location("media_runtime", ROOT / "YouTubeUtilityApp/downloader_runtime.py")
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
     with tempfile.TemporaryDirectory() as temp:
         row = Path(temp) / "fixture"
         row.write_text("# Netscape HTTP Cookie File\nmedia.example.invalid\tFALSE\t/\tTRUE\t0\tselected\tfixture\n")
+        # Capture the final headers without opening a connection in this isolated process.
+        HTTPHandler.do_open = lambda self, connection, request, **kwargs: dict(request.header_items())
         runtime.restrict_session("https://media.example.invalid/watch")
+        def sent_headers(url):
+            request = Request(url, headers={"Authorization": "Bearer synthetic"})
+            request.add_unredirected_header("Cookie", "selected=fixture")
+            return HTTPHandler.do_open(None, None, request)
+
         jar = YoutubeDLCookieJar(row)
         jar.load()
         assert jar.get_cookie_header("https://media.example.invalid/video") == "selected=fixture"
+        assert sent_headers("https://media.example.invalid:443/video") == {
+            "Cookie": "selected=fixture", "Authorization": "Bearer synthetic"}
         for url in ["http://media.example.invalid/video", "https://child.media.example.invalid/video",
-                    "https://media.example.invalid:8443/video", "https://other.invalid/video"]:
+                    "https://media.example.invalid:8443/video", "https://media.example.invalid:0/video",
+                    "https://other.invalid/video"]:
             assert not jar.get_cookie_header(url)
+            assert not sent_headers(url)
         import subprocess
         try:
             subprocess.run(["ffmpeg", "-cookies", "synthetic"], check=False)

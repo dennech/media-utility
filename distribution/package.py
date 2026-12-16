@@ -26,7 +26,7 @@ def assets_at(cache):
         path = cache / name
         if not path.exists():
             with tempfile.NamedTemporaryFile(dir=cache) as download:
-                run("curl", "--proto", "=https", "--proto-redir", "=https", "-fLsS", spec["url"], "-o", download.name)
+                run("curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fLsS", spec["url"], "-o", download.name)
                 if hashlib.sha256(Path(download.name).read_bytes()).hexdigest() != spec["sha256"]:
                     raise ValueError(f"Download checksum mismatch: {name}")
                 shutil.copyfile(download.name, path)
@@ -56,6 +56,8 @@ def copy_python(archive, engine):
     with tarfile.open(archive) as source:
         for entry in source:
             path = Path(entry.name)
+            if path.is_absolute() or ".." in path.parts:
+                raise ValueError("Invalid path in Python archive.")
             stdlib = path.parts[:3] == ("python", "lib", "python3.13")
             if not entry.isfile() or (not stdlib and str(path) not in ("python/bin/python3.13", "python/lib/libpython3.13.dylib")):
                 continue
@@ -87,7 +89,7 @@ def stage(architecture, cache, media, app, stage_dir):
     binaries.mkdir(parents=True)
     build_ca_bundle(cache, resources)
     triplet = "aarch64" if architecture == "arm64" else "x86_64"
-    copy_python(cache / f"cpython-3.13.18+20261110-{triplet}-apple-darwin-install_only_stripped.tar.gz", engine)
+    copy_python(cache / f"cpython-3.13.18+20261201-{triplet}-apple-darwin-install_only_stripped.tar.gz", engine)
     with ZipFile(cache / f"deno-{triplet}-apple-darwin.zip") as source:
         source.extract("deno", binaries)
     for name in ("ffmpeg", "ffprobe"):
@@ -112,6 +114,10 @@ def stage(architecture, cache, media, app, stage_dir):
     # Preserve vendor signatures and entitlements when provided. Sign every remaining Mach-O.
     for binary in [*binaries.iterdir(), engine / "python/bin/python3.13", *engine.rglob("*.dylib"), *engine.rglob("*.so")]:
         run("lipo", "-verify_arch", architecture, binary)
+        if binary == binaries / "deno":
+            run("codesign", "--verify", "--strict",
+                '-R=anchor apple generic and certificate leaf[subject.OU] = "2H4KBF436B" and identifier "deno"', binary)
+            continue
         verified = subprocess.run(["codesign", "--verify", binary], stderr=subprocess.DEVNULL)
         if verified.returncode:
             run("codesign", "--force", "--timestamp=none", "--sign", "-", binary)

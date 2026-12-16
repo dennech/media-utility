@@ -4,10 +4,10 @@ Media Utility использует отдельные программы для 
 
 | Компонент | Версия | Исходный проект |
 | --- | --- | --- |
-| yt-dlp | 2026.10.21, официальный Unix zipapp со встроенным EJS | https://github.com/yt-dlp/yt-dlp |
-| CPython | 3.13.18, сборка 20261110 | https://github.com/astral-sh/python-build-standalone |
-| Deno | 2.9.8 | https://github.com/denoland/deno |
-| FFmpeg и ffprobe | 8.1.3, GPL версии 2 или новее | https://ffmpeg.org/ |
+| yt-dlp | 2026.12.06, официальный Unix zipapp со встроенным EJS | https://github.com/yt-dlp/yt-dlp |
+| CPython | 3.13.18, сборка 20261201 с OpenSSL 3.5.10 | https://github.com/astral-sh/python-build-standalone |
+| Deno | 2.9.9 | https://github.com/denoland/deno |
+| FFmpeg и ffprobe | 8.1.4, GPL версии 2 или новее | https://ffmpeg.org/ |
 | x264 | b35605ace3ddf7c1a5d67a2eb553f034aef41d55, GPL версии 2 или новее | https://code.videolan.org/videolan/x264 |
 | Корневые сертификаты Mozilla | 113 сертификатов, MPL 2.0 | [Архив проекта curl](https://curl.se/docs/caextract.html) |
 

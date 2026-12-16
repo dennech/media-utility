@@ -2,20 +2,22 @@
 # Build the standalone GPL FFmpeg programs from the two source archives in the release.
 set -eo pipefail
 arch=${1:?arm64 or x86_64}
-src=${2:?directory with ffmpeg-8.1.3.tar.xz and x264.tar.gz}
+src=${2:?directory with ffmpeg-8.1.4.tar.xz and x264.tar.gz}
 work=${3:?new build directory}
 case "$arch" in
   arm64) triplet=aarch64-apple-darwin; ffarch=aarch64; x264flags=(); fflags=() ;;
   x86_64) triplet=x86_64-apple-darwin; ffarch=x86_64; x264flags=(--disable-asm); fflags=(--disable-x86asm) ;;
   *) exit 2 ;;
 esac
-[[ "$(shasum -a 256 < "$src/ffmpeg-8.1.3.tar.xz")" == "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3  -" ]]
+[[ "$(shasum -a 256 < "$src/ffmpeg-8.1.4.tar.xz")" == "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  -" ]]
 [[ "$(shasum -a 256 < "$src/x264.tar.gz")" == "cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9  -" ]]
 mkdir -p "$work"/{x264,ffmpeg,prefix,bin}
 tar -xf "$src/x264.tar.gz" -C "$work/x264" --strip-components 1
-tar -xf "$src/ffmpeg-8.1.3.tar.xz" -C "$work/ffmpeg" --strip-components 1
+tar -xf "$src/ffmpeg-8.1.4.tar.xz" -C "$work/ffmpeg" --strip-components 1
 export MACOSX_DEPLOYMENT_TARGET=14.0
-flags="-arch $arch -mmacosx-version-min=14.0 -ffile-prefix-map=$work=."
+flags="-arch $arch -mmacosx-version-min=14.0"
+# FFmpeg embeds configure arguments in its binaries. Keep the build path out of them.
+export CFLAGS="-ffile-prefix-map=$work=."
 export CC=clang
 export PKG_CONFIG_LIBDIR="$work/prefix/lib/pkgconfig"
 unset PKG_CONFIG_PATH

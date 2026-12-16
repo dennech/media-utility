@@ -14,7 +14,7 @@ if [[ -f "$target/yt-dlp" && "$(/usr/bin/shasum -a 256 < "$target/yt-dlp")" == "
 fi
 stage=$(/usr/bin/mktemp "$target/.download.XXXXXXXX")
 trap '/bin/rm -f "$stage"' EXIT
-/usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+/usr/bin/curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
     "https://github.com/yt-dlp/yt-dlp/releases/download/$version/yt-dlp" -o "$stage"
 actual=$(/usr/bin/shasum -a 256 < "$stage")
 [[ "$actual" == "$digest  -" ]] || { echo "Downloader checksum mismatch." >&2; exit 1; }
