@@ -201,9 +201,34 @@ def yt_dlp_base_command(cookies_file: Path | None) -> list[str]:
     return command
 
 
-def load_metadata(url: str, cookies_file: Path | None) -> dict[str, Any]:
-    completed = run_command(yt_dlp_base_command(cookies_file) + ["-J", "--", url], capture_output=True)
-    return json.loads(completed.stdout)
+def vimeo_player_fallback_url(url: str) -> str | None:
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.port not in (None, 443)
+            or parsed.username is not None or parsed.password is not None):
+        return None
+    if (parsed.hostname or "").lower() not in {"vimeo.com", "www.vimeo.com"}:
+        return None
+    video_id = parsed.path.strip("/")
+    if not video_id or not video_id.isascii() or not video_id.isdecimal():
+        return None
+    return f"https://player.vimeo.com/video/{video_id}"
+
+
+def load_metadata(url: str, cookies_file: Path | None) -> tuple[str, dict[str, Any]]:
+    try:
+        completed = run_command(yt_dlp_base_command(cookies_file) + ["-J", "--", url], capture_output=True)
+        return url, json.loads(completed.stdout)
+    except subprocess.CalledProcessError as error:
+        fallback = vimeo_player_fallback_url(url) if cookies_file is None else None
+        if fallback and "the web client only works when logged-in" in (error.stderr or "").lower():
+            try:
+                completed = run_command(yt_dlp_base_command(None) + ["-J", "--", fallback], capture_output=True)
+                return fallback, json.loads(completed.stdout)
+            except subprocess.CalledProcessError as fallback_error:
+                err_text = (fallback_error.stderr or "").lower()
+                if any(token in err_text for token in ("certificate_verify_failed", "certificate verify failed", "drm protected")):
+                    raise
+        raise
 
 
 def clean_name(value: str) -> str:
@@ -466,12 +491,12 @@ def main() -> int:
                 if args.cookies:
                     cookies = Path(sessions) / "session.txt"
                     write_scoped_cookies(args.cookies, host, cookies)
-                metadata = load_metadata(url, cookies)
+                media_url, metadata = load_metadata(url, cookies)
                 stem = clean_name(str(metadata.get("title") or metadata.get("id") or "video"))
                 final_path = output_dir / f"{stem}.{args.output_container}"
                 if final_path.exists() and not args.force:
                     raise FileExistsError("The destination already exists.")
-                source = download_source(url, metadata, cookies, args.audio_policy, Path(work))
+                source = download_source(media_url, metadata, cookies, args.audio_policy, Path(work))
                 if args.output_container == "mov":
                     intermediate = output_dir / f"{stem}.source.mkv"
                     if args.keep_intermediate and intermediate.exists() and not args.force:

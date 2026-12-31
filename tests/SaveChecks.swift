@@ -139,6 +139,15 @@ struct SaveChecks {
                 precondition(!issue.permitsAnonymousRetry(for: url.absoluteString))
             }
         }
+        precondition(DownloadCoordinator.vimeoPlayerFallbackURL(for: URL(string: "https://vimeo.com/22439234")!)?.absoluteString == "https://player.vimeo.com/video/22439234")
+        precondition(DownloadCoordinator.vimeoPlayerFallbackURL(for: URL(string: "https://www.vimeo.com/22439234/")!)?.absoluteString == "https://player.vimeo.com/video/22439234")
+        for invalid in ["http://vimeo.com/22439234", "https://vimeo.com/22439234/abcdef",
+                        "https://vimeo.com.example.invalid/22439234", "https://vimeo.com:8443/22439234",
+                        "https://player.vimeo.com/video/22439234"] {
+            precondition(DownloadCoordinator.vimeoPlayerFallbackURL(for: URL(string: invalid)!) == nil)
+        }
+        let drmErr = coordinator.requestError("ERROR: This format is DRM protected", url: target, stage: .download, access: .anonymous)
+        if case .unsupportedFormat(let msg) = drmErr { precondition(msg.contains("DRM")) } else { preconditionFailure("Expected DRM error") }
         _ = coordinator.requestCancellation()
         do {
             _ = try await coordinator.resolveMediaURL(short) { _ in }

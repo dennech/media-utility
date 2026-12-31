@@ -89,7 +89,7 @@ def stage(architecture, cache, media, app, stage_dir):
     binaries.mkdir(parents=True)
     build_ca_bundle(cache, resources)
     triplet = "aarch64" if architecture == "arm64" else "x86_64"
-    copy_python(cache / f"cpython-3.13.18+20261201-{triplet}-apple-darwin-install_only_stripped.tar.gz", engine)
+    copy_python(cache / f"cpython-3.13.18+20261215-{triplet}-apple-darwin-install_only_stripped.tar.gz", engine)
     with ZipFile(cache / f"deno-{triplet}-apple-darwin.zip") as source:
         source.extract("deno", binaries)
     for name in ("ffmpeg", "ffprobe"):

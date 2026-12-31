@@ -109,6 +109,15 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(media.pick_audio_format([hls_ad, hls_audio], "aac-first").format_id, "aud")
         storyboard = {"format_id": "sb0", "vcodec": "none", "acodec": "none", "ext": "mhtml", "protocol": "mhtml", "format_note": "audio storyboard"}
         self.assertFalse(media.is_audio_only_format(storyboard))
+        self.assertEqual(media.vimeo_player_fallback_url("https://vimeo.com/22439234"), "https://player.vimeo.com/video/22439234")
+        self.assertIsNone(media.vimeo_player_fallback_url("https://vimeo.com/22439234/hash"))
+        self.assertIsNone(media.vimeo_player_fallback_url("http://vimeo.com/22439234"))
+
+    def test_googlevideo_failover_policy(self):
+        import subprocess
+        command = media.yt_dlp_base_command(None)
+        archive = command[command.index("-S") + 2]
+        subprocess.run([command[0], "-I", "-S", "-B", __file__, "--ggc-failover", archive], check=True)
 
     def test_cli_aborts_on_missing_hls_fragment(self):
         import http.server
@@ -282,6 +291,61 @@ elif __name__ == "__main__" and sys.argv[1:2] == ["--anonymous-policy"]:
         pass
     else:
         raise AssertionError("Anonymous network ffmpeg invocation was allowed")
+elif __name__ == "__main__" and sys.argv[1:2] == ["--ggc-failover"]:
+    import ssl
+    from urllib.error import URLError
+    from urllib.request import Request
+
+    archive = sys.argv[2]
+    sys.path.insert(0, archive)
+    from yt_dlp.networking._urllib import HTTPHandler
+    spec = importlib.util.spec_from_file_location("media_runtime", ROOT / "YouTubeUtilityApp/downloader_runtime.py")
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+
+    q_url = "https://rr1---sn-aaa-111.googlevideo.com/videoplayback?mn=sn-aaa-111,sn-bbb-222&itag=140"
+    p_url = "https://rr2---sn-aaa-111.googlevideo.com/videoplayback/mn/sn-aaa-111,sn-bbb-222/file/seg.ts"
+    assert runtime.googlevideo_fallback_host(q_url) == "rr1---sn-bbb-222.googlevideo.com"
+    assert runtime.googlevideo_fallback_host(p_url) == "rr2---sn-bbb-222.googlevideo.com"
+    for bad in [
+        "http://rr1---sn-aaa-111.googlevideo.com/videoplayback?mn=sn-aaa-111,sn-bbb-222",
+        "https://rr1---sn-aaa-111.googlevideo.com:8443/videoplayback?mn=sn-aaa-111,sn-bbb-222",
+        "https://rr1---sn-aaa-111.googlevideo.com.example.invalid/videoplayback?mn=sn-aaa-111,sn-bbb-222",
+        "https://rr1---sn-aaa-111.googlevideo.com/videoplayback?mn=sn-other,sn-bbb-222",
+        "https://rr1---sn-aaa-111.googlevideo.com/videoplayback?mn=sn-aaa-111,evil.invalid",
+    ]:
+        assert runtime.googlevideo_fallback_host(bad) is None, bad
+
+    seen = []
+    def fake_open(self, connection, request, **kwargs):
+        seen.append((request.host, dict(request.header_items())))
+        if request.host == "rr1---sn-aaa-111.googlevideo.com":
+            raise URLError(TimeoutError("The handshake operation timed out"))
+        if request.host == "rr3---sn-cert-111.googlevideo.com":
+            raise URLError(ssl.SSLCertVerificationError("certificate verify failed"))
+        return request.host
+
+    HTTPHandler.do_open = fake_open
+    runtime.install_googlevideo_failover()
+    def authed_req(url):
+        req = Request(url, headers={"Authorization": "Bearer synthetic"})
+        req.add_unredirected_header("Cookie", "selected=fixture")
+        return req
+    assert HTTPHandler.do_open(None, None, authed_req(q_url)) == "rr1---sn-bbb-222.googlevideo.com"
+    assert [h for h, _ in seen] == ["rr1---sn-aaa-111.googlevideo.com", "rr1---sn-bbb-222.googlevideo.com"]
+    assert "Cookie" not in seen[-1][1] and "Authorization" not in seen[-1][1]
+    # Cached host should switch immediately and also strip Cookie/Authorization headers.
+    assert HTTPHandler.do_open(None, None, authed_req(q_url)) == "rr1---sn-bbb-222.googlevideo.com"
+    assert [h for h, _ in seen] == ["rr1---sn-aaa-111.googlevideo.com", "rr1---sn-bbb-222.googlevideo.com", "rr1---sn-bbb-222.googlevideo.com"]
+    assert "Cookie" not in seen[-1][1] and "Authorization" not in seen[-1][1]
+    # TLS certificate verification errors must NEVER fail over.
+    cert_url = "https://rr3---sn-cert-111.googlevideo.com/videoplayback?mn=sn-cert-111,sn-bbb-222"
+    try:
+        HTTPHandler.do_open(None, None, Request(cert_url))
+    except URLError as err:
+        assert isinstance(err.reason, ssl.SSLCertVerificationError)
+    else:
+        raise AssertionError("TLS certificate error triggered failover")
 elif __name__ == "__main__" and sys.argv[1:2] == ["--session"]:
     from urllib.request import Request
     archive = sys.argv[2]
@@ -304,6 +368,19 @@ elif __name__ == "__main__" and sys.argv[1:2] == ["--session"]:
 
         jar = YoutubeDLCookieJar(row)
         jar.load()
+        assert jar.get_cookie_header("https://media.example.invalid/video") == "selected=fixture"
+        # Third-party Set-Cookie responses must not mutate or delete cookies for the allowed origin (CVE-2026-124249).
+        from email.message import Message
+        class FakeResponse:
+            def __init__(self, header):
+                self._msg = Message()
+                self._msg["Set-Cookie"] = header
+            def info(self):
+                return self._msg
+        jar.extract_cookies(
+            FakeResponse("selected=wiped; Domain=media.example.invalid; Path=/; Max-Age=0"),
+            Request("https://other.invalid/redirect"),
+        )
         assert jar.get_cookie_header("https://media.example.invalid/video") == "selected=fixture"
         assert sent_headers("https://media.example.invalid:443/video") == {
             "Cookie": "selected=fixture", "Authorization": "Bearer synthetic"}

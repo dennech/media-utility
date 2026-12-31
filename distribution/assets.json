@@ -11,17 +11,17 @@
     "url": "https://www.mozilla.org/media/MPL/2.0/index.815ca599c9df.txt",
     "sha256": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85"
   },
-  "cpython-3.13.18+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz": {
-    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18+20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
-    "sha256": "268742d897c489ab565f7d6d00079ddf27cf5960abae4901dfb9abe51a774474"
+  "cpython-3.13.18+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz",
+    "sha256": "d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8"
   },
-  "cpython-3.13.18+20261201-x86_64-apple-darwin-install_only_stripped.tar.gz": {
-    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18+20261201-x86_64-apple-darwin-install_only_stripped.tar.gz",
-    "sha256": "da5273ffab2c8ea9dcade58c3f9fbf9df8cc43c7838b7d1e65b0a00b8c2e4e06"
+  "cpython-3.13.18+20261215-x86_64-apple-darwin-install_only_stripped.tar.gz": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18+20261215-x86_64-apple-darwin-install_only_stripped.tar.gz",
+    "sha256": "f42a1c210e73a27dcbecb5bafc0ef6733b5d9f2606c73fc714ecef3e3428cfc0"
   },
   "python-full.tar.zst": {
-    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.13.18+20261201-aarch64-apple-darwin-pgo+lto-full.tar.zst",
-    "sha256": "f0c9f1fd14eb4d934d5c7630a9003eabdcc6002ccaa82347709725ac0d7d10ed"
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18+20261215-aarch64-apple-darwin-pgo+lto-full.tar.zst",
+    "sha256": "6ad47cac88184b0b23167ac7554c3a11f73f455c0df8420f4c32ec18a992759a"
   },
   "deno-aarch64-apple-darwin.zip": {
     "url": "https://github.com/denoland/deno/releases/download/v2.9.10/deno-aarch64-apple-darwin.zip",
@@ -67,9 +67,9 @@
     "url": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/THIRD_PARTY_LICENSES.txt",
     "sha256": "510233b06ab5222b087d3384ac82ee3f369fde9991fb71e08175d88b72383584"
   },
-  "ffmpeg-8.1.4.tar.xz": {
-    "url": "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",
-    "sha256": "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac"
+  "ffmpeg-8.1-c9f829d653.tar.gz": {
+    "url": "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/c9f829d6537c35a5754b54464cc884e3ad4b69ac",
+    "sha256": "2e476b1b2322c98f0aed6b3115c57812e776719c53d2f8b590bb461a0f0747de"
   },
   "x264.tar.gz": {
     "url": "https://codeload.github.com/mirror/x264/tar.gz/b35605ace3ddf7c1a5d67a2eb553f034aef41d55",

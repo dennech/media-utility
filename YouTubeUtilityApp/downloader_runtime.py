@@ -4,15 +4,87 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
+import re
+import ssl
 import sys
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.error import URLError
+from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
 
 def origin(url):
     parsed = urlsplit(url)
     port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
     return parsed.scheme, parsed.hostname, port
+
+
+_GGC_HOST = re.compile(r"^(rr\d+---)(sn-[a-z0-9-]+)(\.googlevideo\.com)$")
+_GGC_NODE = re.compile(r"^sn-[a-z0-9-]+$")
+_GGC_PATH_MN = re.compile(r"/mn/([^/]+)")
+_GGC_FAILOVER_INSTALLED = False
+
+
+def googlevideo_fallback_host(url):
+    """Return the signed secondary googlevideo.com edge host from `mn`, if present."""
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.port not in (None, 443) or parsed.username is not None or parsed.password is not None:
+        return None
+    host = (parsed.hostname or "").lower()
+    match = _GGC_HOST.fullmatch(host)
+    if not match:
+        return None
+    prefix, primary, suffix = match.groups()
+    raw_mn = parse_qs(parsed.query).get("mn", [""])[0]
+    if not raw_mn:
+        path_match = _GGC_PATH_MN.search(parsed.path)
+        raw_mn = unquote(path_match.group(1)) if path_match else ""
+    nodes = raw_mn.split(",")
+    if len(nodes) < 2 or nodes[0] != primary:
+        return None
+    fallback = nodes[1]
+    if not _GGC_NODE.fullmatch(fallback) or fallback == primary:
+        return None
+    return prefix + fallback + suffix
+
+
+def _rewrite_request_host(request, alt_host):
+    parsed = urlsplit(request.full_url)
+    request.full_url = urlunsplit((parsed.scheme, alt_host, parsed.path, parsed.query, parsed.fragment))
+    request.host = alt_host
+    for header in ("Host", "Cookie", "Authorization"):
+        request.remove_header(header)
+
+
+def install_googlevideo_failover():
+    """Switch timed-out primary googlevideo.com GGC nodes to the signed secondary `mn` node."""
+    global _GGC_FAILOVER_INSTALLED
+    if _GGC_FAILOVER_INSTALLED:
+        return
+    from yt_dlp.networking._urllib import HTTPHandler
+
+    failed_hosts = {}
+    open_request = HTTPHandler.do_open
+
+    def open_with_failover(handler, connection, request, **kwargs):
+        url = request.full_url
+        host = (urlsplit(url).hostname or "").lower()
+        alt = googlevideo_fallback_host(url)
+        if alt and host in failed_hosts:
+            _rewrite_request_host(request, alt)
+            return open_request(handler, connection, request, **kwargs)
+        try:
+            return open_request(handler, connection, request, **kwargs)
+        except URLError as err:
+            reason = err.reason
+            if (alt and isinstance(reason, (TimeoutError, ConnectionError))
+                    and not isinstance(reason, ssl.SSLError)):
+                failed_hosts[host] = alt
+                _rewrite_request_host(request, alt)
+                return open_request(handler, connection, request, **kwargs)
+            raise
+
+    HTTPHandler.do_open = open_with_failover
+    _GGC_FAILOVER_INSTALLED = True
 
 
 _HELPER_POLICY_INSTALLED = False
@@ -92,6 +164,9 @@ def restrict_session(url, deno=None):
         def return_ok(self, cookie, request):
             return origin(request.full_url) == allowed and super().return_ok(cookie, request)
 
+        def set_ok(self, cookie, request):
+            return origin(request.full_url) == allowed and super().set_ok(cookie, request)
+
     initialize = YoutubeDLCookieJar.__init__
 
     def initialize_scoped(jar, *args, **kwargs):
@@ -99,6 +174,15 @@ def restrict_session(url, deno=None):
         jar.set_policy(SessionPolicy(strict_ns_domain=SessionPolicy.DomainStrictNonDomain))
 
     YoutubeDLCookieJar.__init__ = initialize_scoped
+    extract_cookies = YoutubeDLCookieJar.extract_cookies
+
+    def extract_scoped(jar, response, request):
+        # Block third-party Set-Cookie responses before make_cookies() can mutate or expire jar entries.
+        if origin(request.full_url) != allowed:
+            return
+        return extract_cookies(jar, response, request)
+
+    YoutubeDLCookieJar.extract_cookies = extract_scoped
     open_request = HTTPHandler.do_open
 
     def open_scoped(handler, connection, request, **kwargs):
@@ -193,6 +277,7 @@ def main():
             except Exception:
                 sys.exit("The site session could not be prepared.")
             return
+        install_googlevideo_failover()
         deno = allowed_deno(arguments, engine)
         if "--cookies" in arguments:
             restrict_session(arguments[-1], deno)

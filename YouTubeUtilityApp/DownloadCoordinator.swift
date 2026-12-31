@@ -367,7 +367,7 @@ final class DownloadCoordinator: @unchecked Sendable {
 
         let detailLabel = service == .generic ? "media details" : "\(service.displayName) details"
         progress(.status("Fetching \(detailLabel) (\(cookieAccessMode.statusLabel))..."))
-        let metadata = try await probeMetadata(
+        let (resolvedURL, metadata) = try await probeMetadata(
             url: url,
             toolchain: toolchain,
             cookieAccessMode: cookieAccessMode
@@ -375,7 +375,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         let sourceKind = classifySourceKind(from: metadata.formats)
 
         return PreparedDownload(
-            requestURL: url,
+            requestURL: resolvedURL,
             metadata: metadata,
             cookieAccessMode: cookieAccessMode,
             toolchain: toolchain,
@@ -547,16 +547,42 @@ final class DownloadCoordinator: @unchecked Sendable {
         return errno != ESRCH
     }
 
+    static func vimeoPlayerFallbackURL(for url: URL) -> URL? {
+        guard url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
+              url.user == nil, url.password == nil,
+              let host = url.host(percentEncoded: true)?.lowercased(),
+              host == "vimeo.com" || host == "www.vimeo.com" else { return nil }
+        let trimmed = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty, trimmed.allSatisfy(\.isASCII), trimmed.allSatisfy(\.isNumber) else { return nil }
+        return URL(string: "https://player.vimeo.com/video/\(trimmed)")
+    }
+
     private func probeMetadata(
         url: URL,
         toolchain: Toolchain,
         cookieAccessMode: CookieAccessMode
-    ) async throws -> VideoMetadata {
+    ) async throws -> (URL, VideoMetadata) {
         let outcome = try await runMetadataProbe(url: url, toolchain: toolchain, cookieAccessMode: cookieAccessMode)
         switch outcome {
         case let .success(metadata):
-            return metadata
+            return (url, metadata)
         case let .failure(message):
+            if cookieAccessMode == .anonymous,
+               message.lowercased().contains("the web client only works when logged-in"),
+               let playerURL = Self.vimeoPlayerFallbackURL(for: url) {
+                switch try await runMetadataProbe(url: playerURL, toolchain: toolchain, cookieAccessMode: .anonymous) {
+                case let .success(metadata):
+                    return (playerURL, metadata)
+                case let .failure(fallbackMessage):
+                    let fallbackError = requestError(fallbackMessage, url: playerURL, stage: .metadata, access: .anonymous)
+                    switch fallbackError {
+                    case .certificateVerificationFailed, .unsupportedFormat:
+                        throw fallbackError
+                    default:
+                        break
+                    }
+                }
+            }
             throw requestError(message, url: url, stage: .metadata, access: cookieAccessMode)
         }
     }
@@ -1235,6 +1261,9 @@ final class DownloadCoordinator: @unchecked Sendable {
                 message = "The site requires sign-in or verification to access this media."
             }
             return .authenticationRequired(AuthChallenge(requestURL: url, stage: stage, forbidden: forbidden, promptMessage: message))
+        }
+        if value.contains("drm protected") {
+            return .unsupportedFormat("This media is DRM-protected and cannot be downloaded.")
         }
         if value.contains("requested format is not available") {
             return failure("The requested media stream is unavailable. Check playback in your browser and try the full link again.")
