@@ -24,27 +24,27 @@
     "sha256": "f0c9f1fd14eb4d934d5c7630a9003eabdcc6002ccaa82347709725ac0d7d10ed"
   },
   "deno-aarch64-apple-darwin.zip": {
-    "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64-apple-darwin.zip",
-    "sha256": "09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f"
+    "url": "https://github.com/denoland/deno/releases/download/v2.9.10/deno-aarch64-apple-darwin.zip",
+    "sha256": "ca251cc3a3e5372d6e3e45fe897f618b85b810996d23397d5c07c2581e7d0b85"
   },
   "deno-x86_64-apple-darwin.zip": {
-    "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-apple-darwin.zip",
-    "sha256": "a9b39ef1fb1839eb3a5c37573f3967ce43be4ea0cc0592cacec7a924b2f9e6cb"
+    "url": "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-apple-darwin.zip",
+    "sha256": "23cf3f22b41bed39eb3b417f75420125241a6813f82d2e13c582b3d7da54f26c"
   },
   "Deno-LICENSE.md": {
-    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.9/LICENSE.md",
+    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.10/LICENSE.md",
     "sha256": "f62497fffecc0852960c8d3e6934b9db86d16396e9b604072e923892cae3a588"
   },
   "Deno-node-LICENSE.txt": {
-    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.9/cli/tsc/dts/node/LICENSE",
+    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.10/cli/tsc/dts/node/LICENSE",
     "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
   },
   "Deno-undici-LICENSE.txt": {
-    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.9/cli/tsc/dts/node/undici/LICENSE",
+    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.10/cli/tsc/dts/node/undici/LICENSE",
     "sha256": "a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27"
   },
   "Deno-webgpu-LICENSE.md": {
-    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.9/ext/webgpu/LICENSE.md",
+    "url": "https://raw.githubusercontent.com/denoland/deno/v2.9.10/ext/webgpu/LICENSE.md",
     "sha256": "f62497fffecc0852960c8d3e6934b9db86d16396e9b604072e923892cae3a588"
   },
   "V8-LICENSE.txt": {
@@ -56,15 +56,15 @@
     "sha256": "a7d00bfd54525bc694b6e32f64c7ebcf5e6b7ae3657be5cc12767bce74654a47"
   },
   "yt-dlp": {
-    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp",
-    "sha256": "72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d"
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp",
+    "sha256": "64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf"
   },
   "yt-dlp-LICENSE.txt": {
-    "url": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.06/LICENSE",
+    "url": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/LICENSE",
     "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
   },
   "yt-dlp-third-party.txt": {
-    "url": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.06/THIRD_PARTY_LICENSES.txt",
+    "url": "https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/THIRD_PARTY_LICENSES.txt",
     "sha256": "510233b06ab5222b087d3384ac82ee3f369fde9991fb71e08175d88b72383584"
   },
   "ffmpeg-8.1.4.tar.xz": {
