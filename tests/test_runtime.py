@@ -56,8 +56,9 @@ class RuntimeTests(unittest.TestCase):
         runtime = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(runtime)
         address = "https://media.example.invalid/watch"
-        def cookie(domain, value, shared):
-            return Cookie(0, "id", value, None, False, domain, shared, shared, "/", True, True,
+        def cookie(domain, value, initial_dot):
+            # Chrome's importer sets domain_specified=True even for host-only cookies.
+            return Cookie(0, "id", value, None, False, domain, True, initial_dot, "/", True, True,
                           None, True, None, None, {}, False)
         with tempfile.TemporaryDirectory() as temp, patch.object(Path, "home", return_value=Path(temp)):
             with self.assertRaises(ValueError):
@@ -84,6 +85,113 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
             with self.assertRaises(FileExistsError):
                 runtime.write_site_session([cookie("media.example.invalid", "synthetic", False)], address, dest)
+
+    def test_chrome_importer_respects_host_only_cookies(self):
+        import subprocess
+        command = media.yt_dlp_base_command(None)
+        archive = command[command.index("-S") + 2]
+        subprocess.run([command[0], "-I", "-S", "-B", __file__, "--chrome-cookies", archive], check=True)
+
+    def test_anonymous_helper_policy_blocks_network_ffmpeg(self):
+        import subprocess
+        command = media.yt_dlp_base_command(None)
+        archive = command[command.index("-S") + 2]
+        subprocess.run([command[0], "-I", "-S", "-B", __file__, "--anonymous-policy", archive], check=True)
+
+    def test_cli_base_flags_and_format_detection(self):
+        cmd = media.yt_dlp_base_command(None)
+        self.assertIn("--downloader", cmd)
+        self.assertEqual(cmd[cmd.index("--downloader") + 1], "native")
+        self.assertIn("--abort-on-unavailable-fragments", cmd)
+        hls_ad = {"format_id": "ad", "vcodec": "none", "ext": "mp4", "protocol": "m3u8_native", "format_note": "English (AD)", "source_preference": -2}
+        hls_audio = {"format_id": "aud", "vcodec": "none", "ext": "mp4", "protocol": "m3u8_native", "format_note": "English"}
+        self.assertTrue(media.is_audio_only_format(hls_audio))
+        self.assertEqual(media.pick_audio_format([hls_ad, hls_audio], "aac-first").format_id, "aud")
+        storyboard = {"format_id": "sb0", "vcodec": "none", "acodec": "none", "ext": "mhtml", "protocol": "mhtml", "format_note": "audio storyboard"}
+        self.assertFalse(media.is_audio_only_format(storyboard))
+
+    def test_cli_aborts_on_missing_hls_fragment(self):
+        import http.server
+        import socketserver
+        import subprocess
+        import threading
+
+        class MissingFragmentHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/index.m3u8":
+                    body = (
+                        b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n"
+                        b"#EXTINF:1.0,\nseg1.ts\n#EXTINF:1.0,\nseg2.ts\n#EXTINF:1.0,\nseg3.ts\n#EXT-X-ENDLIST\n"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path in ("/seg1.ts", "/seg3.ts"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.end_headers()
+                    self.wfile.write(b"\x47" + b"\x00" * 187)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with socketserver.TCPServer(("127.0.0.1", 0), MissingFragmentHandler) as server:
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    cmd = media.yt_dlp_base_command(None) + [
+                        "--fragment-retries", "0", "-o", str(Path(tmp) / "out.%(ext)s"),
+                        "--", f"http://127.0.0.1:{port}/index.m3u8",
+                    ]
+                    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+            finally:
+                server.shutdown()
+
+    def test_cli_copies_h264_video_when_audio_is_opus(self):
+        import subprocess
+        from unittest.mock import patch
+
+        ffmpeg = str(media.brew_tool("ffmpeg", "ffmpeg"))
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "h264_opus.mkv"
+            target = Path(tmp) / "out.mov"
+            subprocess.run([
+                ffmpeg, "-nostdin", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=10:duration=0.3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=0.3",
+                "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a:0", "aac", "-metadata:s:a:0", "language=fra", "-disposition:a:0", "0",
+                "-c:a:1", "libopus", "-metadata:s:a:1", "language=eng", "-disposition:a:1", "default",
+                str(source),
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            recorded = []
+            real_run = media.run_command
+
+            def spy(command, capture_output=False):
+                recorded.append(list(command))
+                return real_run(command, capture_output=capture_output)
+
+            with patch.object(media, "run_command", side_effect=spy):
+                media.encode_mov(source, target, 18, "medium")
+            ffmpeg_cmd = next(cmd for cmd in recorded if cmd[0] == "ffmpeg")
+            self.assertIn("-nostdin", ffmpeg_cmd)
+            mapped = [ffmpeg_cmd[i + 1] for i, tok in enumerate(ffmpeg_cmd) if tok == "-map"]
+            self.assertEqual(mapped, ["0:0", "0:2"])
+            self.assertEqual(ffmpeg_cmd[ffmpeg_cmd.index("-c:v") + 1], "copy")
+            self.assertNotIn("libx264", ffmpeg_cmd)
+            self.assertEqual(ffmpeg_cmd[ffmpeg_cmd.index("-c:a") + 1], "aac")
+            out_streams = media.probe_streams(target)["streams"]
+            self.assertEqual({s["codec_type"]: s["codec_name"] for s in out_streams}, {"video": "h264", "audio": "aac"})
+            audio_out = next(s for s in out_streams if s["codec_type"] == "audio")
+            self.assertEqual((audio_out.get("tags") or {}).get("language"), "eng")
 
     def test_existing_mov_survives_invalid_source(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,6 +237,51 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--player"]:
     with patch.object(yt_dlp, "main", side_effect=check_player) as start, patch.object(sys, "argv", argv):
         runpy.run_path(str(runtime), run_name="__main__")
         start.assert_called_once()
+elif __name__ == "__main__" and sys.argv[1:2] == ["--chrome-cookies"]:
+    import sqlite3
+    from unittest.mock import patch
+
+    archive = sys.argv[2]
+    sys.path.insert(0, archive)
+    import yt_dlp.cookies as ytdlp_cookies
+    spec = importlib.util.spec_from_file_location("media_runtime", ROOT / "YouTubeUtilityApp/downloader_runtime.py")
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+
+    class DummyDecryptor:
+        _cookie_counts = {}
+        def decrypt(self, encrypted_value):
+            return encrypted_value.decode("utf-8")
+
+    with tempfile.TemporaryDirectory() as temp:
+        profile = Path(temp) / "Default"
+        profile.mkdir()
+        db = sqlite3.connect(profile / "Cookies")
+        db.execute("CREATE TABLE meta (key TEXT, value TEXT)")
+        db.execute("INSERT INTO meta VALUES ('version', '24')")
+        db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER)")
+        db.execute("INSERT INTO cookies VALUES ('example.invalid', 'host_only', 'nope', X'', '/', 0, 1)")
+        db.execute("INSERT INTO cookies VALUES ('.example.invalid', 'shared', 'ok', X'', '/', 0, 1)")
+        db.commit()
+        db.close()
+        with patch.object(ytdlp_cookies, "get_cookie_decryptor", return_value=DummyDecryptor()):
+            jar = ytdlp_cookies.extract_cookies_from_browser("chrome", profile=str(profile))
+        dest = Path(temp) / "session.txt"
+        runtime.write_site_session(jar, "https://www.example.invalid/watch", dest)
+        rows = dest.read_text().splitlines()[1:]
+        assert rows == ["www.example.invalid\tFALSE\t/\tTRUE\t0\tshared\tok"], rows
+elif __name__ == "__main__" and sys.argv[1:2] == ["--anonymous-policy"]:
+    import subprocess
+    spec = importlib.util.spec_from_file_location("media_runtime", ROOT / "YouTubeUtilityApp/downloader_runtime.py")
+    runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runtime)
+    runtime.install_helper_policy(deno=None)
+    try:
+        subprocess.run(["ffmpeg", "-i", "https://example.invalid/live.m3u8"], check=False)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("Anonymous network ffmpeg invocation was allowed")
 elif __name__ == "__main__" and sys.argv[1:2] == ["--session"]:
     from urllib.request import Request
     archive = sys.argv[2]

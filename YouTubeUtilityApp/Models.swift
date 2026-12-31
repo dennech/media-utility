@@ -467,6 +467,30 @@ struct VideoMetadata: Decodable {
         case originalLanguage = "original_language"
         case formats
     }
+
+    init(id: String?, title: String?, language: String?, originalLanguage: String?, formats: [VideoFormat]) {
+        self.id = id
+        self.title = title
+        self.language = language
+        self.originalLanguage = originalLanguage
+        self.formats = formats
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id)
+        title = try container.decodeIfPresent(String.self, forKey: .title)
+        language = try container.decodeIfPresent(String.self, forKey: .language)
+        originalLanguage = try container.decodeIfPresent(String.self, forKey: .originalLanguage)
+        if let list = try container.decodeIfPresent([VideoFormat].self, forKey: .formats), !list.isEmpty {
+            formats = list
+        } else if let single = try? VideoFormat(from: decoder), !single.formatID.isEmpty {
+            // Direct-file URLs (for example application/octet-stream) omit `formats` and place fields at the root.
+            formats = [single]
+        } else {
+            formats = []
+        }
+    }
 }
 
 struct VideoFormat: Decodable {
@@ -527,13 +551,27 @@ struct ProbeStreams: Decodable {
     let format: ProbeFormat?
 }
 
-struct ProbeStream: Decodable {
-    let codecType: String?
-    let codecName: String?
+struct ProbeDisposition: Decodable {
+    let isDefault: Int?
+    let attachedPic: Int?
 
     enum CodingKeys: String, CodingKey {
+        case isDefault = "default"
+        case attachedPic = "attached_pic"
+    }
+}
+
+struct ProbeStream: Decodable {
+    let index: Int?
+    let codecType: String?
+    let codecName: String?
+    let disposition: ProbeDisposition?
+
+    enum CodingKeys: String, CodingKey {
+        case index
         case codecType = "codec_type"
         case codecName = "codec_name"
+        case disposition
     }
 }
 

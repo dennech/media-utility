@@ -15,6 +15,70 @@ def origin(url):
     return parsed.scheme, parsed.hostname, port
 
 
+_HELPER_POLICY_INSTALLED = False
+
+
+def allowed_deno(arguments, engine):
+    bundled = engine / "bin/deno"
+    if bundled.is_file():
+        return bundled.resolve()
+    if "--cookies" in arguments:
+        return None
+    for index, arg in enumerate(arguments):
+        if arg == "--js-runtimes" and index + 1 < len(arguments):
+            spec = arguments[index + 1]
+        elif arg.startswith("--js-runtimes="):
+            spec = arg.split("=", 1)[1]
+        else:
+            continue
+        if spec.startswith("deno:"):
+            candidate = Path(spec[5:]).resolve()
+            for prefix in (Path("/opt/homebrew/Cellar"), Path("/usr/local/Cellar")):
+                if candidate.is_relative_to(prefix) and os.access(candidate, os.X_OK):
+                    parts = candidate.relative_to(prefix).parts
+                    if len(parts) == 4 and parts[0].split("@")[0] == "deno" and parts[2:] == ("bin", "deno"):
+                        return candidate
+    return None
+
+
+def install_helper_policy(deno=None):
+    """Forbid external network helpers (including unverified FFmpeg TLS) and restrict Deno to offline JS."""
+    global _HELPER_POLICY_INSTALLED
+    if _HELPER_POLICY_INSTALLED:
+        return
+    deno_path = Path(deno).resolve() if deno else None
+
+    # External downloaders can bypass verified Python TLS or serialize cookies in argv.
+    # Permit only local FFmpeg/ffprobe postprocessing and the offline Deno JS solver.
+    def local_helpers(event, args):
+        if event != "subprocess.Popen":
+            return
+        executable, argv, _, _ = args
+        exe = os.fsdecode(executable)
+        if deno_path and Path(exe).resolve() == deno_path:
+            options = list(argv[1:])
+            base = ["run", "--ext=js", "--no-code-cache", "--no-prompt", "--no-remote",
+                    "--no-lock", "--node-modules-dir=none", "--no-config"]
+            if options in (["--version"], ["-V"], base + ["--no-npm", "--cached-only", "-"]):
+                return
+            raise PermissionError("Only the offline JavaScript solver is available.")
+        if Path(exe).name not in {"ffmpeg", "ffprobe"}:
+            raise PermissionError("External helpers are disabled.")
+        for index, argument in enumerate(argv):
+            arg = os.fsdecode(argument)
+            if arg in {"-cookies", "-headers"} or "://" in arg:
+                raise PermissionError("This format requires an external network downloader.")
+            if arg == "-i":
+                if index + 1 >= len(argv):
+                    raise PermissionError("Media postprocessing requires a local input file.")
+                source = os.fsdecode(argv[index + 1]).removeprefix("file:")
+                if not Path(source).is_file():
+                    raise PermissionError("Media postprocessing requires a local file.")
+
+    sys.addaudithook(local_helpers)
+    _HELPER_POLICY_INSTALLED = True
+
+
 def restrict_session(url, deno=None):
     """Apply to the pinned stdlib HTTP transport, including redirects."""
     from yt_dlp.cookies import YoutubeDLCookieJar
@@ -44,32 +108,7 @@ def restrict_session(url, deno=None):
         return open_request(handler, connection, request, **kwargs)
 
     HTTPHandler.do_open = open_scoped
-
-    # Some external downloaders serialize cookies in process arguments. Permit
-    # only local FFmpeg postprocessing and version probes in this process.
-    def local_helpers(event, args):
-        if event != "subprocess.Popen":
-            return
-        executable, argv, _, _ = args
-        if deno and os.fsdecode(executable) == str(deno):
-            options = list(argv[1:])
-            base = ["run", "--ext=js", "--no-code-cache", "--no-prompt", "--no-remote",
-                    "--no-lock", "--node-modules-dir=none", "--no-config"]
-            if options in (["--version"], ["-V"], base + ["--no-npm", "--cached-only", "-"]):
-                return
-            raise PermissionError("Only the bundled offline JavaScript solver is available.")
-        if Path(os.fsdecode(executable)).name not in {"ffmpeg", "ffprobe"}:
-            raise PermissionError("External helpers are disabled for signed-in downloads.")
-        for index, argument in enumerate(argv):
-            arg = os.fsdecode(argument)
-            if arg in {"-cookies", "-headers"} or "://" in arg:
-                raise PermissionError("This format requires an external network downloader.")
-            if arg == "-i":
-                source = os.fsdecode(argv[index + 1]).removeprefix("file:")
-                if not Path(source).is_file():
-                    raise PermissionError("Signed-in postprocessing requires a local file.")
-
-    sys.addaudithook(local_helpers)
+    install_helper_policy(deno)
 
 
 def site_profile(url):
@@ -95,7 +134,7 @@ def write_site_session(cookies, url, target):
     rows = ["# Netscape HTTP Cookie File"]
     for cookie in cookies:
         domain = cookie.domain.lower().lstrip(".")
-        if not domain or not (host == domain or (cookie.domain_specified and host.endswith("." + domain))):
+        if not domain or not (host == domain or (cookie.domain_initial_dot and host.endswith("." + domain))):
             continue
         if cookie.is_expired() or not cookie.name or not cookie.path.startswith("/"):
             continue
@@ -154,9 +193,11 @@ def main():
             except Exception:
                 sys.exit("The site session could not be prepared.")
             return
+        deno = allowed_deno(arguments, engine)
         if "--cookies" in arguments:
-            deno = Path(__file__).parent / "Engine/bin/deno"
-            restrict_session(arguments[-1], deno if deno.is_file() else None)
+            restrict_session(arguments[-1], deno)
+        else:
+            install_helper_policy(deno)
         yt_dlp.main(arguments)
 
 

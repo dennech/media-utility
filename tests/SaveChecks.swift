@@ -156,18 +156,20 @@ struct SaveChecks {
         set -eu
         base="$(dirname "$0")"
         strict=no
+        native=no
         while [ "$#" -gt 0 ]; do
           case "$1" in
             -f) shift; selection="$1" ;;
             -o) shift; target="$1" ;;
             --abort-on-unavailable-fragments) strict=yes ;;
+            --downloader) shift; [ "$1" = "native" ] && native=yes ;;
             --cookies) exit 91 ;;
           esac
           shift
         done
         test ! -e "$target.part"
         touch "$target.part"
-        echo "$selection $strict" >> "$base/attempts"
+        echo "$selection $strict $native" >> "$base/attempts"
         cat "$base/denial" >&2
         exit 1
         """#
@@ -216,7 +218,8 @@ struct SaveChecks {
         let sound = try await attempts(.audioWav)
         guard movie.map({ $0.components(separatedBy: " ")[0] }) == ["137+140","270+234"],
               sound.map({ $0.components(separatedBy: " ")[0] }) == ["140","234"],
-              movie.last?.hasSuffix(" yes") == true, sound.last?.hasSuffix(" yes") == true else {
+              movie.allSatisfy({ $0.hasSuffix(" yes yes") }),
+              sound.allSatisfy({ $0.hasSuffix(" yes yes") }) else {
             print("Unexpected anonymous stream attempts", movie, sound)
             throw DownloadError.downloadFailed("Missing bounded public stream retry")
         }
@@ -225,7 +228,25 @@ struct SaveChecks {
         let noBitrate = json.replacingOccurrences(of: #""acodec":"mp4a","tbr":48"#, with: #""ext":"mp4","format_note":"Default, low""#)
             .replacingOccurrences(of: #""acodec":"mp4a","tbr":128"#, with: #""ext":"mp4","format_note":"Default, high""#)
         let alternate = try await attempts(.audioWav, data: noBitrate)
-        precondition(alternate.last == "234 yes")
+        precondition(alternate.last == "234 yes yes")
+        let hlsSplit = #"""
+        {"title":"HLS Split","formats":[
+          {"format_id":"hls-vid","protocol":"m3u8_native","height":1080,"width":1920,"vcodec":"avc1","acodec":"none","ext":"mp4"},
+          {"format_id":"hls-ad","protocol":"m3u8_native","vcodec":"none","ext":"mp4","language":"en","format_note":"English (AD)","source_preference":-2},
+          {"format_id":"hls-aud","protocol":"m3u8_native","vcodec":"none","ext":"mp4","language":"en","format_note":"English"}
+        ]}
+        """#
+        let hlsAttempt = try await attempts(.videoMov, data: hlsSplit, address: URL(string: "https://example.invalid/hls")!)
+        precondition(hlsAttempt == ["hls-vid+hls-aud yes yes"])
+        let singleDirect = try JSONDecoder().decode(
+            VideoMetadata.self,
+            from: Data(#"{"id":"clip","title":"Direct Clip","format_id":"mp4","ext":"mp4","protocol":"https"}"#.utf8)
+        )
+        precondition(singleDirect.formats.count == 1 && singleDirect.formats[0].formatID == "mp4")
+        let singleAttempt = try await attempts(.videoMov,
+            data: #"{"id":"clip","title":"Direct Clip","format_id":"mp4","ext":"mp4","protocol":"https"}"#,
+            address: URL(string: "https://example.invalid/direct.mp4")!)
+        precondition(singleAttempt == ["mp4 yes yes"])
         let noMatchingAudio = json.replacingOccurrences(of: #""tbr":48,"language":"en""#, with: #""tbr":48,"language":"fr""#)
             .replacingOccurrences(of: #""tbr":128,"language":"en""#, with: #""tbr":128,"language":"fr""#)
         for rows in [try await attempts(.videoMov, data: lower), try await attempts(.audioWav, data: noMatchingAudio),
@@ -239,6 +260,79 @@ struct SaveChecks {
         print("Passed equivalent HLS fallback, language, resolution, consent boundaries and destination integrity.")
     }
 
+    static func checkTranscodeAndProcessIsolation(in root: URL) async throws {
+        // Verify ProcessRunner isolates TMPDIR when requested and closes interactive stdin.
+        let customTmp = root.appendingPathComponent("managed-tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: customTmp, withIntermediateDirectories: false)
+        let envCheck = try await ProcessRunner.run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", #"test ! -t 0 && printf '%s' "$TMPDIR""#],
+            temporaryDirectory: customTmp
+        )
+        precondition(envCheck.exitCode == 0 && envCheck.stdout == customTmp.path)
+
+        // Verify H.264 + Opus preserves original video (-c:v copy) and only re-encodes audio (-c:a aac).
+        let fakeYtdlp = root.appendingPathComponent("fake-ytdlp")
+        let fakeFfprobe = root.appendingPathComponent("fake-ffprobe")
+        let fakeFfmpeg = root.appendingPathComponent("fake-ffmpeg")
+        let ffmpegLog = root.appendingPathComponent("ffmpeg-args")
+        let ytdlpScript = #"""
+        #!/bin/sh
+        set -eu
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            -o) shift; tmpl="$1" ;;
+          esac
+          shift
+        done
+        out="$(printf '%s' "$tmpl" | sed 's/%(ext)s/mkv/')"
+        printf 'synthetic-mkv' > "$out"
+        """#
+        let ffprobeScript = #"""
+        #!/bin/sh
+        printf '{"streams":[{"index":0,"codec_type":"video","codec_name":"h264","disposition":{"default":1}},{"index":1,"codec_type":"audio","codec_name":"aac","disposition":{"default":0}},{"index":2,"codec_type":"audio","codec_name":"opus","disposition":{"default":1}}],"format":{"duration":"2.0"}}'
+        """#
+        let ffmpegScript = #"""
+        #!/bin/sh
+        set -eu
+        base="$(dirname "$0")"
+        printf '%s\n' "$@" > "$base/ffmpeg-args"
+        for last do :; done
+        printf 'synthetic-mov' > "$last"
+        """#
+        for (url, body) in [(fakeYtdlp, ytdlpScript), (fakeFfprobe, ffprobeScript), (fakeFfmpeg, ffmpegScript)] {
+            try body.write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+        let tools = Toolchain(runtime: fakeYtdlp, deno: nil, python: fakeYtdlp, ytDlp: fakeYtdlp,
+                              ffmpeg: fakeFfmpeg, ffprobe: fakeFfprobe, ytDlpVersion: "test", trustState: .trusted("fixture"))
+        let metadata = try JSONDecoder().decode(VideoMetadata.self, from: Data(#"""
+        {"title":"H264 Opus","formats":[
+          {"format_id":"v1","protocol":"https","height":1080,"width":1920,"vcodec":"avc1","acodec":"none"},
+          {"format_id":"a1","protocol":"https","vcodec":"none","acodec":"opus","abr":160}
+        ]}
+        """#.utf8))
+        let dest = root.appendingPathComponent("h264-opus.mov")
+        let req = PreparedDownload(requestURL: URL(string: "https://example.invalid/watch")!, metadata: metadata,
+                                   cookieAccessMode: .anonymous, toolchain: tools, sourceKind: .video, service: .generic)
+        let coordinator = DownloadCoordinator()
+        coordinator.startRequest()
+        _ = try await coordinator.performDownload(
+            prepared: req,
+            mode: .videoMov,
+            videoSettings: .init(preset: .high, preserveOriginalWhenPossible: true),
+            destination: SaveDestination(dest)
+        ) { _ in }
+        let args = try String(contentsOf: ffmpegLog, encoding: .utf8).split(separator: "\n").map(String.init)
+        precondition(args.contains("-nostdin"))
+        let mapValues = zip(args, args.dropFirst()).filter { $0.0 == "-map" }.map(\.1)
+        precondition(mapValues == ["0:0", "0:2"])
+        precondition(args.contains("-c:v") && args[args.firstIndex(of: "-c:v")! + 1] == "copy")
+        precondition(!args.contains("libx264"))
+        precondition(args.contains("-c:a") && args[args.firstIndex(of: "-c:a")! + 1] == "aac")
+        print("Passed H.264+Opus stream-copy, default-track mapping, -nostdin and isolated TMPDIR checks.")
+    }
+
     static func main() async throws {
         try await checkShortLinks()
         try await checkSessionRequests()
@@ -246,6 +340,7 @@ struct SaveChecks {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkPublicStreams(in: root)
+        try await checkTranscodeAndProcessIsolation(in: root)
 
         try await withThrowingTaskGroup(of: Void.self) { children in
             for _ in 0..<32 {

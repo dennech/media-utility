@@ -460,12 +460,14 @@ final class DownloadCoordinator: @unchecked Sendable {
     private func runTrackedProcess(
         executable: URL,
         arguments: [String],
+        temporaryDirectory: URL? = nil,
         onOutput: (@Sendable (ProcessStream, String) -> Void)? = nil
     ) async throws -> ProcessOutput {
         try throwIfCancellationRequested()
         return try await ProcessRunner.run(
             executable: executable,
             arguments: arguments,
+            temporaryDirectory: temporaryDirectory,
             onOutput: onOutput,
             onStart: { [weak self] process in
                 self?.registerActiveProcess(process)
@@ -480,9 +482,11 @@ final class DownloadCoordinator: @unchecked Sendable {
         let tools = try await ToolchainLocator.locate()
         try tools.requireTrustedExecution()
         let target = directory.appendingPathComponent("session.txt")
+        let tempDir = directory.appendingPathComponent("tmp", isDirectory: true)
+        try fileManager.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let result = try await runTrackedProcess(executable: tools.python, arguments: [
             "-I", "-S", "-B", tools.runtime.path, tools.ytDlp.path, "--site-session", url.absoluteString, target.path
-        ])
+        ], temporaryDirectory: tempDir)
         try throwIfCancellationRequested()
         guard result.exitCode == 0 else {
             throw DownloadError.invalidCookiesFile("The site session is unavailable. Finish signing in to the site, allow access if macOS asks, then try again.")
@@ -633,6 +637,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         let conversion = try await runTrackedProcess(
             executable: prepared.toolchain.ffmpeg,
             arguments: [
+                "-nostdin",
                 "-y",
                 "-protocol_whitelist", "file,pipe",
                 "-i", sourceURL.path,
@@ -688,9 +693,6 @@ final class DownloadCoordinator: @unchecked Sendable {
             var args = ytDlpBaseArguments(toolchain: prepared.toolchain, cookieAccessMode: prepared.cookieAccessMode)
             args += ["--newline", "-f", selector]
             if video != nil && audio != nil { args += ["--merge-output-format", "mkv"] }
-            if retry {
-                args += ["--downloader", "native", "--abort-on-unavailable-fragments"]
-            }
             args += ["-o", template, "--", prepared.requestURL.absoluteString]
             let message = video == nil ? "Downloading source audio..." : "Downloading source video..."
             let parser = YtDlpProgressParser(message: message, emit: progress)
@@ -727,8 +729,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         }
         let language = normalizeLanguageCode(original.language ?? metadata.originalLanguage ?? metadata.language)
         let tracks = streaming.filter { format in
-            guard format.vcodec == "none", format.acodec != "none",
-                  hasPlayableAudioTrack(format) || format.ext == "mp4" else { return false }
+            guard isAudioOnlyFormat(format) else { return false }
             let candidate = normalizeLanguageCode(format.language)
             return candidate == language || languageMatches(candidate, preferredLanguage: language)
         }
@@ -755,50 +756,67 @@ final class DownloadCoordinator: @unchecked Sendable {
     ) async throws {
         let probe = try await probeMediaInfo(at: sourcePath, toolchain: toolchain)
         let streams = probe.streams
-        guard let video = streams.first(where: { $0.codecType == "video" }) else {
+        guard let video = preferredStream(ofType: "video", in: streams) else {
             throw DownloadError.conversionFailed("Could not inspect the merged source streams.")
         }
 
-        let audio = streams.first(where: { $0.codecType == "audio" })
+        let audio = preferredStream(ofType: "audio", in: streams)
         let duration = mediaDuration(from: probe)
 
         let videoCodec = video.codecName ?? ""
         let audioCodec = audio?.codecName ?? ""
         let canCopyVideo = movCompatibleVideoCodecs.contains(videoCodec)
         let canCopyAudio = audio == nil || movCompatibleAudioCodecs.contains(audioCodec)
-        let canCopy = canCopyVideo && canCopyAudio
-        let shouldPreserveOriginal = videoSettings.preserveOriginalWhenPossible && canCopy
-        let processingMessage = shouldPreserveOriginal ? "Copying original video..." : videoSettings.processingMessage
+        let copyVideo = videoSettings.preserveOriginalWhenPossible && canCopyVideo
+        let copyAudio = audio == nil || (videoSettings.preserveOriginalWhenPossible && canCopyAudio)
+        let processingMessage: String
+        if copyVideo && copyAudio {
+            processingMessage = "Copying original video..."
+        } else if copyVideo {
+            processingMessage = "Copying video and converting audio..."
+        } else {
+            processingMessage = videoSettings.processingMessage
+        }
 
+        let videoMap = video.index.map { "0:\($0)" } ?? "0:v:0"
         var arguments = [
+            "-nostdin",
             "-y",
             "-protocol_whitelist", "file,pipe",
             "-i", sourcePath.path,
             "-progress", "pipe:2",
             "-nostats",
+            "-map", videoMap,
         ]
+        if let audio {
+            let audioMap = audio.index.map { "0:\($0)" } ?? "0:a:0"
+            arguments += ["-map", audioMap]
+        }
         if duration != nil {
             progress(.processing(message: processingMessage, downloadFraction: 1, fraction: 0))
         } else {
             progress(.status(processingMessage))
         }
 
-        if shouldPreserveOriginal {
+        if copyVideo && copyAudio {
             arguments += [
                 "-c", "copy",
                 "-movflags", "+faststart",
                 outputPath.path,
             ]
         } else {
-            arguments += [
-                "-map", "0",
-                "-c:v", "libx264",
-                "-preset", videoSettings.preset.ffmpegPreset,
-                "-crf", videoSettings.preset.crf,
-                "-pix_fmt", "yuv420p",
-            ]
-            if let audio {
-                if videoSettings.preserveOriginalWhenPossible && movCompatibleAudioCodecs.contains(audio.codecName ?? "") {
+            if copyVideo {
+                arguments += ["-c:v", "copy"]
+            } else {
+                arguments += [
+                    "-c:v", "libx264",
+                    "-preset", videoSettings.preset.ffmpegPreset,
+                    "-crf", videoSettings.preset.crf,
+                    "-pix_fmt", "yuv420p",
+                ]
+            }
+            if audio != nil {
+                if copyAudio {
                     arguments += ["-c:a", "copy"]
                 } else {
                     arguments += ["-c:a", "aac", "-b:a", videoSettings.preset.audioBitrate]
@@ -850,6 +868,15 @@ final class DownloadCoordinator: @unchecked Sendable {
 
         let probeData = Data(probe.stdout.utf8)
         return try JSONDecoder().decode(ProbeStreams.self, from: probeData)
+    }
+
+    private func preferredStream(ofType codecType: String, in streams: [ProbeStream]) -> ProbeStream? {
+        let matching = streams.filter { stream in
+            guard stream.codecType == codecType else { return false }
+            if codecType == "video", stream.disposition?.attachedPic == 1 { return false }
+            return true
+        }
+        return matching.first(where: { $0.disposition?.isDefault == 1 }) ?? matching.first
     }
 
     private func mediaDuration(from probe: ProbeStreams) -> TimeInterval? {
@@ -984,12 +1011,14 @@ final class DownloadCoordinator: @unchecked Sendable {
 
     private func ytDlpBaseArguments(toolchain: Toolchain, cookieAccessMode: CookieAccessMode) -> [String] {
         var arguments = ["-I", "-S", "-B", toolchain.runtime.path, toolchain.ytDlp.path, "--ignore-config", "--no-plugin-dirs",
-                         "--no-remote-components", "--no-js-runtimes", "--no-cache-dir", "--no-playlist", "--ffmpeg-location", toolchain.ffmpegDirectory.path]
+                         "--no-remote-components", "--no-js-runtimes", "--no-cache-dir", "--no-playlist",
+                         "--downloader", "native", "--abort-on-unavailable-fragments",
+                         "--ffmpeg-location", toolchain.ffmpegDirectory.path]
         switch cookieAccessMode {
         case .anonymous:
             if let deno = toolchain.deno { arguments += ["--js-runtimes", "deno:" + deno.path] }
         case let .cookiesFile(url):
-            arguments += ["--downloader", "native", "--cookies", url.path]
+            arguments += ["--cookies", url.path]
             if let deno = toolchain.deno, deno.path == toolchain.runtime.deletingLastPathComponent().appendingPathComponent("Engine/bin/deno").resolvingSymlinksInPath().path {
                 arguments += ["--js-runtimes", "deno:" + deno.path]
             }
@@ -1017,7 +1046,11 @@ final class DownloadCoordinator: @unchecked Sendable {
     }
 
     private func isAudioOnlyFormat(_ format: VideoFormat) -> Bool {
-        (format.vcodec ?? "none") == "none" && hasPlayableAudioTrack(format)
+        guard (format.vcodec ?? "none") == "none", format.acodec != "none" else { return false }
+        if hasPlayableAudioTrack(format) { return true }
+        return format.vcodec == "none"
+            && streamingProtocols.contains(format.protocolName ?? "")
+            && ["mp4", "ts", "webm"].contains((format.ext ?? "").lowercased())
     }
 
     private func hasPlayableAudioTrack(_ format: VideoFormat) -> Bool {
@@ -1058,6 +1091,7 @@ final class DownloadCoordinator: @unchecked Sendable {
         let note = format.formatNote?.lowercased() ?? ""
         let drcScore = note.contains("drc") ? 0 : 1
         let protocolScore = streamingProtocols.contains(format.protocolName ?? "") ? 0 : 1
+        let sourcePreference = format.sourcePreference ?? 0
         let abr = format.abr ?? format.tbr ?? 0
         let asr = format.asr ?? 0
         let size = format.filesize ?? format.filesizeApprox ?? 0
@@ -1067,6 +1101,7 @@ final class DownloadCoordinator: @unchecked Sendable {
             Double(language.preferenceScore),
             Double(drcScore),
             Double(protocolScore),
+            Double(sourcePreference),
             abr,
             Double(asr),
             size,
@@ -1134,7 +1169,7 @@ final class DownloadCoordinator: @unchecked Sendable {
 
     private func classifySourceKind(from formats: [VideoFormat]) -> SourceKind {
         let hasVideo = formats.contains { ($0.vcodec ?? "none") != "none" || isUnspecifiedVideoFile($0) }
-        let hasAudio = formats.contains(where: hasPlayableAudioTrack)
+        let hasAudio = formats.contains { hasPlayableAudioTrack($0) || isAudioOnlyFormat($0) }
 
         if hasVideo || !hasAudio {
             return .video
@@ -1386,6 +1421,7 @@ enum ProcessRunner {
     static func run(
         executable: URL,
         arguments: [String],
+        temporaryDirectory: URL? = nil,
         onOutput: (@Sendable (ProcessStream, String) -> Void)? = nil,
         onStart: (@Sendable (Process) -> Void)? = nil,
         onFinish: (@Sendable (Process) -> Void)? = nil
@@ -1395,7 +1431,8 @@ enum ProcessRunner {
         let stderr = Pipe()
         process.executableURL = executable
         process.arguments = arguments
-        process.environment = sanitizedEnvironment()
+        process.environment = sanitizedEnvironment(temporaryDirectory: temporaryDirectory)
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdout
         process.standardError = stderr
         // Register before launch so even a child that exits immediately signals completion.
@@ -1434,7 +1471,7 @@ enum ProcessRunner {
         }
     }
 
-    private static func sanitizedEnvironment() -> [String: String] {
+    private static func sanitizedEnvironment(temporaryDirectory: URL? = nil) -> [String: String] {
         let source = ProcessInfo.processInfo.environment
         let fallbackPath = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].joined(separator: ":")
         let preservedKeys = ["HOME", "TMPDIR", "LANG", "LC_ALL"]
@@ -1448,6 +1485,9 @@ enum ProcessRunner {
             if let value = source[key], !value.isEmpty {
                 environment[key] = value
             }
+        }
+        if let temporaryDirectory {
+            environment["TMPDIR"] = temporaryDirectory.path
         }
 
         if environment["LANG"] == nil {

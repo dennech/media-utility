@@ -121,7 +121,8 @@ def run_command(command: list[str], capture_output: bool = False) -> subprocess.
         command = [str(brew_tool(command[0], "ffmpeg")), *command[1:]]
     env = {key: os.environ[key] for key in ("HOME", "TMPDIR", "LANG", "LC_ALL") if key in os.environ}
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
+    return subprocess.run(command, check=True, text=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
                           stderr=subprocess.PIPE if capture_output else subprocess.DEVNULL, env=env)
 
 
@@ -186,9 +187,10 @@ def yt_dlp_base_command(cookies_file: Path | None) -> list[str]:
         raise ValueError("Install ffmpeg and ffprobe from the same package.")
     command = [str(brew_tool("python3", "python")), "-I", "-S", str(lock_path.with_name("downloader_runtime.py")), str(archive),
                "--ignore-config", "--no-plugin-dirs", "--no-remote-components", "--no-js-runtimes", "--no-cache-dir",
-               "--no-playlist", "--ffmpeg-location", str(ffmpeg_dir)]
+               "--no-playlist", "--downloader", "native", "--abort-on-unavailable-fragments",
+               "--ffmpeg-location", str(ffmpeg_dir)]
     if cookies_file:
-        command.extend(["--downloader", "native", "--cookies", str(cookies_file)])
+        command.extend(["--cookies", str(cookies_file)])
     else:
         try:
             deno = brew_tool("deno", "deno")
@@ -219,9 +221,14 @@ def clean_name(value: str) -> str:
 
 
 def is_audio_only_format(fmt: dict[str, Any]) -> bool:
-    if fmt.get("vcodec") != "none":
+    if fmt.get("vcodec") != "none" or fmt.get("acodec") == "none":
         return False
-    if fmt.get("acodec") not in (None, "none"):
+    if fmt.get("acodec") is not None:
+        return True
+    ext = str(fmt.get("ext") or "").lower()
+    if ext in {"mp3", "m4a", "wav", "ogg", "opus", "flac", "aac"}:
+        return True
+    if fmt.get("protocol") in STREAMING_PROTOCOLS and ext in {"mp4", "ts", "webm"}:
         return True
     format_note = str(fmt.get("format_note") or "").lower()
     return bool(fmt.get("abr") or fmt.get("asr") or "audio" in format_note)
@@ -238,12 +245,13 @@ def pick_audio_format(formats: list[dict[str, Any]], policy: str) -> FormatChoic
     else:
         pool = candidates
 
-    def rank(fmt: dict[str, Any]) -> tuple[int, float, int, float]:
+    def rank(fmt: dict[str, Any]) -> tuple[int, int, float, int, float]:
         protocol_score = 0 if fmt.get("protocol") in STREAMING_PROTOCOLS else 1
+        source_preference = int(fmt.get("source_preference") or 0)
         abr = float(fmt.get("abr") or fmt.get("tbr") or 0.0)
         asr = int(fmt.get("asr") or 0)
         size = float(fmt.get("filesize") or fmt.get("filesize_approx") or 0.0)
-        return (protocol_score, abr, asr, size)
+        return (protocol_score, source_preference, abr, asr, size)
 
     chosen = max(pool, key=rank)
     return FormatChoice(
@@ -290,7 +298,7 @@ def download_source(
     audio_policy: str,
     output_dir: Path,
 ) -> Path:
-    formats = metadata.get("formats") or []
+    formats = metadata.get("formats") or ([metadata] if metadata.get("format_id") else [])
     split_video = any(f.get("vcodec") not in (None, "none") and f.get("acodec") == "none" for f in formats)
     if split_video and any(is_audio_only_format(f) for f in formats):
         video = pick_video_format(formats)
@@ -346,25 +354,44 @@ def convert_to_mov(source_path: Path, output_path: Path, crf: int, preset: str, 
         publish(staged, output_path, force)
 
 
+def preferred_stream(streams: list[dict[str, Any]], codec_type: str) -> dict[str, Any] | None:
+    matching = [
+        stream
+        for stream in streams
+        if stream.get("codec_type") == codec_type
+        and not (codec_type == "video" and (stream.get("disposition") or {}).get("attached_pic") == 1)
+    ]
+    return next(
+        (stream for stream in matching if (stream.get("disposition") or {}).get("default") == 1),
+        matching[0] if matching else None,
+    )
+
+
 def encode_mov(source_path: Path, output_path: Path, crf: int, preset: str) -> None:
     streams = probe_streams(source_path).get("streams") or []
-    video_stream = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
-    audio_stream = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
+    video_stream = preferred_stream(streams, "video")
+    audio_stream = preferred_stream(streams, "audio")
     if not video_stream or not audio_stream:
         raise RuntimeError(f"Could not find both video and audio streams in {source_path}")
 
+    video_map = f"0:{video_stream['index']}" if video_stream.get("index") is not None else "0:v:0"
+    audio_map = f"0:{audio_stream['index']}" if audio_stream.get("index") is not None else "0:a:0"
     video_codec = str(video_stream.get("codec_name") or "")
     audio_codec = str(audio_stream.get("codec_name") or "")
-    can_copy = (
-        video_codec in MOV_COMPATIBLE_VIDEO_CODECS and audio_codec in MOV_COMPATIBLE_AUDIO_CODECS
-    )
+    copy_video = video_codec in MOV_COMPATIBLE_VIDEO_CODECS
+    copy_audio = audio_codec in MOV_COMPATIBLE_AUDIO_CODECS
 
-    if can_copy:
+    if copy_video and copy_audio:
         command = [
             "ffmpeg",
+            "-nostdin",
             "-y",
             "-i",
             str(source_path),
+            "-map",
+            video_map,
+            "-map",
+            audio_map,
             "-c",
             "copy",
             "-movflags",
@@ -375,29 +402,38 @@ def encode_mov(source_path: Path, output_path: Path, crf: int, preset: str) -> N
     else:
         command = [
             "ffmpeg",
+            "-nostdin",
             "-y",
             "-i",
             str(source_path),
             "-map",
-            "0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            preset,
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
+            video_map,
+            "-map",
+            audio_map,
         ]
-        if audio_codec in MOV_COMPATIBLE_AUDIO_CODECS:
+        if copy_video:
+            command.extend(["-c:v", "copy"])
+            print(f"Copying video and transcoding audio ({audio_codec} -> aac), output: {output_path.name}")
+        else:
+            command.extend([
+                "-c:v",
+                "libx264",
+                "-preset",
+                preset,
+                "-crf",
+                str(crf),
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            print(
+                f"Transcoding video for MOV compatibility ({video_codec} -> h264), output: "
+                f"{output_path.name}"
+            )
+        if copy_audio:
             command.extend(["-c:a", "copy"])
         else:
             command.extend(["-c:a", "aac", "-b:a", "192k"])
         command.extend(["-movflags", "+faststart", str(output_path)])
-        print(
-            f"Transcoding video for MOV compatibility ({video_codec} -> h264), output: "
-            f"{output_path.name}"
-        )
 
     run_command(command)
 
