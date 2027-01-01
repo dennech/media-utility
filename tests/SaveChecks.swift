@@ -307,7 +307,13 @@ struct SaveChecks {
         base="$(dirname "$0")"
         printf '%s\n' "$@" > "$base/ffmpeg-args"
         for last do :; done
-        printf 'synthetic-mov' > "$last"
+        printf 'synthetic-output' > "$last"
+        # The converter has already created staged data when cancellation arrives.
+        printf 'out_time_us=1000000\nprogress=continue\n' >&2
+        if [ -f "$base/fail-conversion" ]; then
+          printf 'ERROR: synthetic conversion failure\n' >&2
+          exit 1
+        fi
         """#
         for (url, body) in [(fakeYtdlp, ytdlpScript), (fakeFfprobe, ffprobeScript), (fakeFfmpeg, ffmpegScript)] {
             try body.write(to: url, atomically: true, encoding: .utf8)
@@ -340,6 +346,54 @@ struct SaveChecks {
         precondition(!args.contains("libx264"))
         precondition(args.contains("-c:a") && args[args.firstIndex(of: "-c:a")! + 1] == "aac")
         print("Passed H.264+Opus stream-copy, default-track mapping, -nostdin and isolated TMPDIR checks.")
+
+        // Exercise the real coordinator, progress parser and staging/publish path,
+        // rather than requiring a live media service for cancellation coverage.
+        let failFlag = root.appendingPathComponent("fail-conversion")
+        for mode in DownloadMode.allCases {
+            let existing = root.appendingPathComponent("preserve." + mode.fileExtension)
+            let original = Data("original-".utf8) + Data(mode.fileExtension.utf8)
+            try original.write(to: existing)
+            coordinator.startRequest()
+            do {
+                _ = try await coordinator.performDownload(
+                    prepared: req, mode: mode,
+                    videoSettings: .init(preset: .high, preserveOriginalWhenPossible: false),
+                    destination: SaveDestination(existing)
+                ) { update in
+                    if let fraction = update.processingFraction, fraction > 0 && fraction < 1 {
+                        _ = coordinator.requestCancellation()
+                    }
+                }
+                preconditionFailure("Canceled conversion was published")
+            } catch DownloadError.interrupted {}
+            let afterCancellation = try Data(contentsOf: existing)
+            precondition(afterCancellation == original)
+
+            try Data().write(to: failFlag)
+            coordinator.startRequest()
+            do {
+                _ = try await coordinator.performDownload(
+                    prepared: req, mode: mode,
+                    videoSettings: .init(preset: .high, preserveOriginalWhenPossible: false),
+                    destination: SaveDestination(existing)
+                ) { _ in }
+                preconditionFailure("Failed conversion was published")
+            } catch DownloadError.conversionFailed {}
+            try FileManager.default.removeItem(at: failFlag)
+            let afterFailure = try Data(contentsOf: existing)
+            precondition(afterFailure == original)
+
+            coordinator.startRequest()
+            _ = try await coordinator.performDownload(
+                prepared: req, mode: mode,
+                videoSettings: .init(preset: .high, preserveOriginalWhenPossible: false),
+                destination: SaveDestination(existing)
+            ) { _ in }
+            let afterSuccess = try Data(contentsOf: existing)
+            precondition(afterSuccess == Data("synthetic-output".utf8))
+            print("Passed cancellation during conversion, failed conversion and successful retry for", mode.fileExtension)
+        }
     }
 
     static func main() async throws {
