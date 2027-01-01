@@ -13,6 +13,33 @@ import download_youtube as media
 
 
 class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        # CI on Intel uses checksum-pinned standalone FFmpeg programs because
+        # Homebrew no longer publishes Intel bottles. Only these tests override
+        # tool discovery; the production CLI and default tests keep their
+        # Homebrew provenance checks.
+        directory = os.environ.get("MEDIA_UTILITY_TEST_FFMPEG_DIR")
+        if not directory:
+            return
+        from unittest.mock import patch
+        original = media.brew_tool
+        tools = Path(directory).resolve(strict=True)
+        paths = {name: (tools / name).resolve(strict=True) for name in ("ffmpeg", "ffprobe")}
+        for path in paths.values():
+            self.assertEqual(path.parent, tools)
+            self.assertTrue(path.is_file() and os.access(path, os.X_OK))
+
+        def test_tool(name, formula):
+            if name in paths and formula == "ffmpeg":
+                return paths[name]
+            if name == "python3" and formula == "python":
+                return Path(sys.executable).resolve(strict=True)
+            return original(name, formula)
+
+        patcher = patch.object(media, "brew_tool", side_effect=test_tool)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_https_roots_are_verified_before_use(self):
         from unittest.mock import patch
         spec = importlib.util.spec_from_file_location("runtime", ROOT / "YouTubeUtilityApp/downloader_runtime.py")

@@ -1,0 +1,118 @@
+name: macOS CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Build and verify a native DMG (no publishing)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native checks (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify native architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          xcodebuild -version
+      - name: Install Apple Silicon test dependencies
+        if: matrix.arch == 'arm64'
+        run: |
+          brew install python ffmpeg pkg-config
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          "$(brew --prefix)/bin/python3" --version
+          "$(brew --prefix)/bin/ffmpeg" -version
+      - name: Prepare Intel test dependencies
+        if: matrix.arch == 'x86_64'
+        run: |
+          # Homebrew stopped publishing Intel bottles in 2026. Reuse the
+          # runner's Python/pkg-config and pinned Intel test-only binaries.
+          # Source: https://ffmpeg.org/download.html (evermeet.cx builds).
+          # Both archives were verified against the publisher's signing key
+          # 20F6EA3E0CFD6B4C53447A73476C4B611A660874 before pinning SHA-256.
+          python3 --version
+          pkg-config --version
+          test_tools=$(mktemp -d "$RUNNER_TEMP/media-test-tools.XXXXXXXX")
+          curl -q --fail --silent --show-error --location --retry 2 --max-time 180 \
+            --proto '=https' --proto-redir '=https' \
+            https://evermeet.cx/ffmpeg/ffmpeg-9.1.zip -o "$test_tools/ffmpeg.zip"
+          curl -q --fail --silent --show-error --location --retry 2 --max-time 180 \
+            --proto '=https' --proto-redir '=https' \
+            https://evermeet.cx/ffmpeg/ffprobe-9.1.zip -o "$test_tools/ffprobe.zip"
+          (cd "$test_tools" && printf '%s  %s\n' \
+            9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a ffmpeg.zip \
+            fe81b028c213d6387a5c6b315692b3ceddcd31eb6dae55bbcae257a862573918 ffprobe.zip \
+            | shasum -a 256 -c -)
+          for tool in ffmpeg ffprobe; do
+            /usr/bin/unzip -p "$test_tools/$tool.zip" "$tool" > "$test_tools/$tool"
+            chmod 755 "$test_tools/$tool"
+            test "$(lipo -archs "$test_tools/$tool")" = x86_64
+            "$test_tools/$tool" -version
+          done
+          echo "MEDIA_UTILITY_TEST_FFMPEG_DIR=$test_tools" >> "$GITHUB_ENV"
+      - name: Install verified downloader
+        run: ./script/install-tools.sh
+      - name: Run Swift and Python regression checks
+        run: ./tests/run-checks.sh
+      - name: Build unsigned Release app and verify architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          xcodebuild -project YouTubeUtilityApp.xcodeproj -scheme YouTubeUtilityApp \
+            -configuration Release -destination "platform=macOS,arch=$EXPECTED_ARCH" \
+            -derivedDataPath "$RUNNER_TEMP/media-xcode" \
+            ARCHS="$EXPECTED_ARCH" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build
+          binary="$RUNNER_TEMP/media-xcode/Build/Products/Release/Media Utility.app/Contents/MacOS/YouTubeUtilityApp"
+          test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
+      - name: Build and verify native release DMG
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.package)
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          JOBS: '3'
+        run: |
+          work=$(mktemp -d /private/tmp/media-ci.XXXXXXXX)
+          trap 'rm -rf "$work"' EXIT
+          python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "distribution"); from package import assets_at; assets_at(Path(sys.argv[1]))' "$work/assets"
+          ./distribution/build-media-tools.sh "$EXPECTED_ARCH" "$work/assets" "$work/media"
+          python3 distribution/package.py "$EXPECTED_ARCH" "$work/assets" "$work/media" \
+            "$RUNNER_TEMP/media-xcode/Build/Products/Release/Media Utility.app" "$work/dist"
+          app="$work/dist/$EXPECTED_ARCH-image/Media Utility.app"
+          engine="$app/Contents/Resources/Engine"
+          test "$(lipo -archs "$app/Contents/MacOS/YouTubeUtilityApp")" = "$EXPECTED_ARCH"
+          "$engine/python/bin/python3.13" -I -S "$engine/yt-dlp" --version
+          "$engine/bin/ffmpeg" -version
+          "$engine/bin/ffprobe" -version
+          "$engine/bin/deno" --version
+          codesign --verify --deep --strict "$app"
+          hdiutil verify -quiet "$work"/dist/*.dmg
