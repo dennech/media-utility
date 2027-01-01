@@ -113,7 +113,8 @@ def stage(architecture, cache, media, app, stage_dir):
     run("/usr/bin/tar", "-xf", cache / "python-full.tar.zst", "-C", licenses, "--strip-components", "1", "python/licenses")
     # Preserve vendor signatures and entitlements when provided. Sign every remaining Mach-O.
     for binary in [*binaries.iterdir(), engine / "python/bin/python3.13", *engine.rglob("*.dylib"), *engine.rglob("*.so")]:
-        run("lipo", "-verify_arch", architecture, binary)
+        # Xcode 16.4 treats trailing paths as additional architecture flags.
+        run("lipo", binary, "-verify_arch", architecture)
         if binary == binaries / "deno":
             run("codesign", "--verify", "--strict",
                 '-R=anchor apple generic and certificate leaf[subject.OU] = "2H4KBF436B" and identifier "deno"', binary)
