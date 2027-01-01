@@ -110,7 +110,8 @@ jobs:
           app="$work/dist/$EXPECTED_ARCH-image/Media Utility.app"
           engine="$app/Contents/Resources/Engine"
           test "$(lipo -archs "$app/Contents/MacOS/YouTubeUtilityApp")" = "$EXPECTED_ARCH"
-          "$engine/python/bin/python3.13" -I -S "$engine/yt-dlp" --version
+          # Match the app runtime flags; do not generate bytecode in signed resources.
+          "$engine/python/bin/python3.13" -I -S -B "$engine/yt-dlp" --version
           "$engine/bin/ffmpeg" -version
           "$engine/bin/ffprobe" -version
           "$engine/bin/deno" --version
